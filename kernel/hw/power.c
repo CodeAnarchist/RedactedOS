@@ -5,6 +5,9 @@
 #include "exceptions/irq.h"
 #include "types.h"
 
+typedef void (*cpp_fini_fn)(void);
+extern cpp_fini_fn __fini_array_start[], __fini_array_end[];
+
 static inline uint64_t hvc_call(uint64_t fid, uint64_t x1, uint64_t x2, uint64_t x3){
     register uint64_t r0 asm("x0") = fid;
     register uint64_t r1 asm("x1") = x1;
@@ -48,6 +51,10 @@ static inline void psci_off(){
 
 void hw_shutdown(shutdown_mode mode){
     disable_interrupt();
+    for (cpp_fini_fn* fn = __fini_array_end; fn != __fini_array_start;) {
+        fn--;
+        (*fn)();
+    }
 
     if (RPI_BOARD != 0){
         if (mode == SHUTDOWN_REBOOT) rpi_full_reset();

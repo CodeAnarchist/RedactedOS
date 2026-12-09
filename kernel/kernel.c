@@ -32,6 +32,9 @@
 
 extern void trace();
 
+typedef void (*cpp_init_fn)(void);
+extern cpp_init_fn __init_array_start[], __init_array_end[];
+
 extern char __bss_start[];
 extern char __bss_end[];
 void kernel_main(uint64_t board_type, uint64_t dtb_pa) {
@@ -50,6 +53,8 @@ void kernel_main(uint64_t board_type, uint64_t dtb_pa) {
     set_exception_vectors();
 
     init_main_process();
+
+    for (cpp_init_fn* fn = __init_array_start; fn < __init_array_end; fn++) (*fn)();
     
 //    if (BOARD_TYPE == 1) disable_visual();
 

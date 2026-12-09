@@ -16,7 +16,7 @@ ifeq ($(TEST),true)
 endif
 
 CFLAGS   := $(CFLAGS_BASE) $(CPPFLAGS)
-CXXFLAGS := $(CXXFLAGS_BASE) $(CPPFLAGS)
+CXXFLAGS := $(CXXFLAGS_BASE) $(CPPFLAGS) -fno-use-cxa-atexit
 LDFLAGS  := $(LDFLAGS_BASE) -T $(shell ls *.ld) --defsym=LOAD_ADDR=$(LOAD_ADDR)
 
 CLEAN_OBJS := $(shell find . -name '*.o')
