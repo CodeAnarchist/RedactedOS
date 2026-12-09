@@ -7,6 +7,8 @@
 #include "types.h"
 #include "networking/interface_manager.h"
 #include "networking/network.h"
+#include "networking/link_layer/link_utils.h"
+    //TODO add device reset, pnp/hotplug and teardown
 
 #define kprintfv(fmt, ...) ({ if (verbose){ kprintf(fmt, ##__VA_ARGS__); } })
 
@@ -27,7 +29,6 @@ static size_t g_count = 0;
 static int g_eth_next = 0;
 static int g_wif_next = 0;
 static int g_net_next = 0;
-static bool g_lo_added = false;
 static bool verbose = true;
 
 static void make_ifname(char* dst, size_t cap, const char* prefix){
@@ -46,7 +47,6 @@ static void make_ifname(char* dst, size_t cap, const char* prefix){
 }
 
 static void add_loopback(){
-    if (g_lo_added) return;
     if (g_count >= MAX_L2_INTERFACES) return;
     net_nic_desc_t* d = &g_nics[g_count++];
     memset(d, 0, sizeof(*d));
@@ -59,11 +59,10 @@ static void add_loopback(){
     d->kind = NET_DEV_LOOPBACK;
     d->speed_mbps = 0xFFFFFFFFu;
     d->duplex = LINK_DUPLEX_UNKNOWN;
-    g_lo_added = true;
     kprintfv("[net-bus] added loopback ifname=%s",d->ifname);
 }
 
-static bool is_virtio_net(uint16_t vendor, uint16_t device, uint8_t class_code, uint8_t subclass) {
+static bool is_virtio_net(uint16_t vendor, uint16_t device, uint8_t class_code, uint8_t subclass) {//TODO driver
     if (vendor != 0x1AF4) return false;
     if (class_code == 0x02) return true;
     if (device == 0x1000) return true;
@@ -76,7 +75,7 @@ int net_bus_init(){
     g_eth_next = 0;
     g_wif_next = 0;
     g_net_next = 0;
-    g_lo_added = false;
+    add_loopback();
 
     kprintfv("[net-bus] init");
 
@@ -157,8 +156,6 @@ int net_bus_init(){
         }
     }
 
-    if (!g_lo_added && g_count < MAX_L2_INTERFACES) add_loopback();
-
     kprintfv("[net-bus] total_if=%u",(unsigned)g_count);
     return (int)g_count;
 }
@@ -189,10 +186,10 @@ const char* net_bus_hw_ifname(int idx){
 void net_bus_get_mac(int idx, uint8_t out_mac[6]) {
     if (!out_mac) return;
     if (idx < 0 || (size_t)idx >= g_count) {
-        memset(out_mac, 0, 6);
+        mac_clear(out_mac);
         return;
     }
-    memcpy(out_mac, g_nics[idx].mac, 6);
+    mac_copy(out_mac, g_nics[idx].mac);
 }
 
 uint16_t net_bus_get_mtu(int idx){

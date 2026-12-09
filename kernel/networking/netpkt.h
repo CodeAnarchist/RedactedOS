@@ -8,9 +8,12 @@ extern "C" {
 
 typedef struct netpkt netpkt_t;
 
+#define NETPKT_F_LOOPBACK (1 << 1)
+#define NETPKT_F_MULTICAST_LOOP (1 << 2)
+
 typedef void (*netpkt_free_fn)(void* ctx, uintptr_t base);
 
-#define NETPKT_MAX_ALLOC 65535u
+#define NETPKT_MAX_ALLOC (UINT16_MAX + 128)
 #define NETPKT_MAX_PAGE_BYTES (32ull * 1024ull * 1024ull)
 
 netpkt_t* netpkt_alloc(uint32_t data_capacity, uint32_t headroom, uint32_t tailroom);
@@ -22,6 +25,8 @@ void netpkt_unref(netpkt_t* p);
 
 uintptr_t netpkt_data(const netpkt_t* p);
 uint32_t netpkt_len(const netpkt_t* p);
+uint32_t netpkt_flags(const netpkt_t* p);
+void netpkt_set_flags(netpkt_t* p, uint32_t flags);
 //NOTE use this only for small reads to avoid unnecessary payload copies
 bool netpkt_copyout(const netpkt_t* p, uint32_t off, void* dst, uint32_t len);
 
@@ -32,6 +37,7 @@ bool netpkt_pull(netpkt_t* p, uint32_t bytes);
 bool netpkt_trim(netpkt_t* p, uint32_t new_len);
 
 void* netpkt_push(netpkt_t* p, uint32_t bytes);
+void* netpkt_push_header(netpkt_t* p, uint32_t bytes);
 void* netpkt_put(netpkt_t* p, uint32_t bytes);
 
 bool netpkt_ensure_headroom(netpkt_t* p, uint32_t need);

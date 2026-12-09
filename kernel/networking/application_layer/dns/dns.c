@@ -36,8 +36,8 @@ static dns_result_t perform_dns_query_once(socket_handle_t sock, const net_l4_en
     int64_t sent = send_to_socket(sock, &dst, (void*)request_buffer, request_len);
     if (sent != request_len) return DNS_ERR_SEND;
 
-    uint32_t waited_ms = 0;
-    while (waited_ms < timeout_ms){
+    uint64_t start = get_time();
+    while (get_time() - start < timeout_ms){
         uint8_t response_buffer[512];
         net_l4_endpoint source;
         int64_t received = receive_from_socket(sock, response_buffer, sizeof(response_buffer), &source);
@@ -46,39 +46,39 @@ static dns_result_t perform_dns_query_once(socket_handle_t sock, const net_l4_en
             dns_record_t parsed[DNS_QUERY_RECORDS];
             uint32_t parsed_count = 0;
             uint16_t flags = 0;
-            if (!dns_wire_parse_records(response_buffer, received_len, true, message_id, parsed, DNS_QUERY_RECORDS, &parsed_count, &flags)||
-                (flags & (DNS_FLAG_QR | DNS_OPCODE_MASK | DNS_FLAG_TC)) != DNS_FLAG_QR) {
-                msleep(50);
-                waited_ms += 50;
-                continue;
-            }
-            if ((flags & DNS_RCODE_MASK) == DNS_RCODE_NXDOMAIN) return DNS_ERR_NXDOMAIN;
-            if (flags & DNS_RCODE_MASK) return DNS_ERR_NO_ANSWER;
+            if (dns_wire_parse_records(response_buffer, received_len, true, message_id, parsed, DNS_QUERY_RECORDS, &parsed_count, &flags) &&
+                (flags & (DNS_FLAG_QR | DNS_OPCODE_MASK | DNS_FLAG_TC)) == DNS_FLAG_QR) {
+                if ((flags & DNS_RCODE_MASK) == DNS_RCODE_NXDOMAIN) return DNS_ERR_NXDOMAIN;
+                if (flags & DNS_RCODE_MASK) return DNS_ERR_NO_ANSWER;
 
-            uint32_t count = 0;
-            for (uint32_t i = 0; i < parsed_count; i++) {
-                if ((parsed[i].rrclass & DNS_CLASS_MASK) != DNS_CLASS_IN) continue;
-                if (qtype != DNS_TYPE_ANY && parsed[i].type != qtype && parsed[i].type != DNS_TYPE_CNAME) continue;
-                if (count < max_records) out_records[count] = parsed[i];
-                count++;
-            }
+                uint32_t count = 0;
+                for (uint32_t i = 0; i < parsed_count; i++) {
+                    if ((parsed[i].rrclass & DNS_CLASS_MASK) != DNS_CLASS_IN) continue;
+                    if (qtype != DNS_TYPE_ANY && parsed[i].type != qtype && parsed[i].type != DNS_TYPE_CNAME) continue;
+                    if (count < max_records) out_records[count] = parsed[i];
+                    count++;
+                }
 
-            if (count) {
-                if (out_count) *out_count = count < max_records ? count : max_records;
-                return DNS_OK;
+                if (count) {
+                    if (out_count) *out_count = count < max_records ? count : max_records;
+                    return DNS_OK;
+                }
+                return DNS_ERR_NO_ANSWER;
             }
-            return DNS_ERR_NO_ANSWER;
         }
-        msleep(50);
-        waited_ms += 50;
+        uint64_t elapsed = get_time() - start;
+        if (elapsed >= timeout_ms) break;
+        uint64_t remaining = timeout_ms - elapsed;
+        msleep(remaining > 50 ? 50 : remaining);
     }
     return DNS_ERR_TIMEOUT;
 }
 
 static bool pick_dns(l3_id_t l3_id, net_l4_endpoint* out_primary, net_l4_endpoint* out_secondary) {
     if (l3_id) {
-        l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(l3_id);
-        if (v4) {
+        if (l3_id <= MAX_IPV4_L3_INTERFACES) {
+            l3_ipv4_interface_t* v4 = l3_v4(l3_id);
+            if (!v4) return false;
             uint32_t primary = v4->runtime_opts_v4.dns[0];
             uint32_t secondary = v4->runtime_opts_v4.dns[1];
             if (out_primary) make_ep(&primary, 0, IP_VER4, out_primary);
@@ -86,7 +86,7 @@ static bool pick_dns(l3_id_t l3_id, net_l4_endpoint* out_primary, net_l4_endpoin
             return primary || secondary;
         }
 
-        l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(l3_id);
+        l3_ipv6_interface_t* v6 = l3_v6(l3_id);
         if (!v6) return false;
         bool have_primary = !ipv6_is_unspecified(v6->runtime_opts_v6.dns[0]);
         bool have_secondary = !ipv6_is_unspecified(v6->runtime_opts_v6.dns[1]);
@@ -132,7 +132,7 @@ static dns_result_t dns_query_selected(l3_id_t l3_id, const net_l4_endpoint* pri
     if (which == DNS_USE_PRIMARY && !have_primary) return DNS_ERR_NO_DNS;
     if (which == DNS_USE_SECONDARY && !have_secondary) return DNS_ERR_NO_DNS;
     if (which == DNS_USE_BOTH && !have_primary && !have_secondary) return DNS_ERR_NO_DNS;
-    socket_handle_t sock = create_socket(PROTO_UDP, &(SocketOptions){.flags = SOCK_OPT_NONBLOCK});
+    socket_handle_t sock = create_socket(SOCKET_KIND_UDP, PROTO_UDP, &(SocketOptions){.flags = SOCK_OPT_NONBLOCK});
     if (!sock) return DNS_ERR_SOCKET;
     if (l3_id) {
         SockBindSpec spec = {.kind = BIND_L3, .l3_id = l3_id};

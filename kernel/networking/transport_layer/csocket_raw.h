@@ -6,6 +6,9 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#define SOCKET_RAW_SUPPORTED_OPTIONS (SOCK_OPT_RECV_TIMEOUT | SOCK_OPT_DEBUG | SOCK_OPT_DONTFRAG | \
+    SOCK_OPT_TTL | SOCK_OPT_MULTICAST_HOPS | SOCK_OPT_MULTICAST_LOOP | SOCK_OPT_FILTER | SOCK_OPT_NONBLOCK | SOCK_OPT_DONTROUTE)
 //TODO pmtu validation
 socket_impl_t socket_raw_create(ksocket_t* owner, const SocketOptions* extra);
 void socket_destroy_raw(socket_impl_t sh);

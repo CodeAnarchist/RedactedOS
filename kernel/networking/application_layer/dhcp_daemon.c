@@ -1,6 +1,7 @@
 #include "dhcp_daemon.h"
 
 #include "std/memory.h"
+#include "alloc/allocate.h"
 #include "kernel_processes/kprocess_loader.h"
 #include "exceptions/irq.h"
 #include "random/random.h"
@@ -35,34 +36,35 @@ typedef enum {
 } dhcp_apply_result_t;
 
 typedef struct {
-    uint8_t ifindex;
-    l3_id_t l3_id;
+    uint64_t t1_left_ms;
+    uint64_t t2_left_ms;
+    uint64_t lease_left_ms;
+    uint64_t retry_left_ms;
+    socket_handle_t sock;
     uint32_t seen_epoch;
     uint32_t seen_generation;
     ipv4_cfg_t mode;
     dhcp_state_t state;
-    uint64_t t1_left_ms;
-    uint64_t t2_left_ms;
-    uint64_t lease_left_ms;
     uint32_t last_tick_ms;
     uint32_t last_xid;
     uint32_t trans_xid;
     uint32_t server_ip_net;
-    uint8_t mac[MAC_ADDR_LEN];
-    bool mac_ok;
-    bool needs_inform;
-    socket_handle_t sock;
-    uint64_t retry_left_ms;
     uint32_t rx_fast_left_ms;
     uint32_t backoff_ms;
     uint32_t force_renew_seen;
+    l3_id_t l3_id;
+    uint8_t mac[MAC_ADDR_LEN];
+    uint8_t ifindex;
+    bool mac_ok;
+    bool needs_inform;
 } dhcp_if_state_t;
 
 static volatile uint32_t g_force_renew_generation;
 static volatile uint8_t g_dhcp_running;
 static volatile uint8_t g_dhcp_pending;
 static volatile uint8_t g_dhcp_rekick;
-static dhcp_if_state_t g_if[MAX_IPV4_L3_INTERFACES];
+static dhcp_if_state_t *g_if;
+static int g_if_cap;
 static int g_if_count = 0;
 
 #define DHCP_ACTIVE_TICK_MS 100
@@ -92,10 +94,11 @@ static uint32_t dhcp_next_backoff_ms(dhcp_if_state_t* st) {
     return (uint32_t)val;
 }
 
-static void ensure_inventory() {
+static bool ensure_inventory() {
+    bool complete = true;
     for (int i = 0; i < g_if_count;) {
         dhcp_if_state_t* st = &g_if[i];
-        l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(st->l3_id);
+        l3_ipv4_interface_t* v4 = l3_v4(st->l3_id);
         if (!ipv4_l3_is_active(v4) || v4->generation != st->seen_generation) {
             if (st->sock) close_socket(st->sock);
             if (i < g_if_count - 1) g_if[i] = g_if[g_if_count - 1];
@@ -119,6 +122,17 @@ static void ensure_inventory() {
                 }
             }
             if (found || g_if_count >= MAX_IPV4_L3_INTERFACES) continue;
+            if (g_if_count == g_if_cap) {
+                int cap = g_if_cap ? g_if_cap * 2 : MAX_IPV4_PER_INTERFACE;
+                if (cap > MAX_IPV4_L3_INTERFACES) cap = MAX_IPV4_L3_INTERFACES;
+                dhcp_if_state_t* states = reallocate(g_if, cap*sizeof(*states));
+                if (!states) {
+                    complete = false;
+                    continue;
+                }
+                g_if = states;
+                g_if_cap = cap;
+            }
             dhcp_if_state_t* st = &g_if[g_if_count++];
             memset(st, 0, sizeof(*st));
             st->ifindex = l2->ifindex;
@@ -156,7 +170,7 @@ static void ensure_inventory() {
     
     for (int i = 0; i < g_if_count; i++) {
         dhcp_if_state_t* st = &g_if[i];
-        l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(st->l3_id);
+        l3_ipv4_interface_t* v4 = l3_v4(st->l3_id);
         if (!ipv4_l3_is_active(v4)) continue;
 
         if (st->mode != v4->mode) {
@@ -179,7 +193,7 @@ static void ensure_inventory() {
 
         bool needs_socket = v4->mode == IPV4_CFG_DHCP || st->needs_inform;
         if (needs_socket && !st->sock) {
-            st->sock = create_socket(PROTO_UDP, &(SocketOptions){.flags = SOCK_OPT_NONBLOCK});
+            st->sock = create_socket(SOCKET_KIND_UDP, PROTO_UDP, &(SocketOptions){.flags = SOCK_OPT_NONBLOCK});
             if (st->sock) {
                 SockBindSpec spec = {.kind = BIND_L3, .ver = IP_VER4, .l3_id = st->l3_id};
                 if (set_socket_option(st->sock, SOCK_OPT_BROADCAST_ALLOWED, NULL, 0) != SOCK_OK || bind_socket(st->sock, &spec, 68) != SOCK_OK) {
@@ -192,6 +206,12 @@ static void ensure_inventory() {
             st->sock = 0;
         }
     }
+    if (!g_if_count && g_if) {
+        release(g_if);
+        g_if = NULL;
+        g_if_cap = 0;
+    }
+    return complete;
 }
 
 static uint32_t udp_wait_for_type_on(socket_handle_t sock, uint8_t wanted, uint32_t expect_xid, const uint8_t mac[MAC_ADDR_LEN], dhcp_packet* out, uint32_t timeout_ms) {
@@ -204,7 +224,7 @@ static uint32_t udp_wait_for_type_on(socket_handle_t sock, uint8_t wanted, uint3
         int64_t r = receive_from_socket(sock, out, sizeof(*out), &src);
         if (r > 0) {
             if (src.port != 67) continue;
-            if ((size_t)r < sizeof(dhcp_packet) - sizeof(out->options) + 4) continue;
+            if ((size_t)r < offsetof(dhcp_packet, options) + 4) continue;
             if (out->htype != 1 || out->hlen != MAC_ADDR_LEN) continue;
             if (!dhcp_has_valid_cookie(out)) continue;
             if (expect_xid && out->xid != expect_xid) continue;
@@ -229,7 +249,7 @@ static uint32_t udp_wait_for_ack_or_nak(socket_handle_t sock, uint32_t expect_xi
         int64_t r = receive_from_socket(sock, out, sizeof(*out), &src);
         if (r > 0) {
             if (src.port != 67) continue;
-            if ((size_t)r < sizeof(dhcp_packet) - sizeof(out->options) + 4) continue;
+            if ((size_t)r < offsetof(dhcp_packet, options) + 4) continue;
             if (out->htype != 1 || out->hlen != MAC_ADDR_LEN) continue;
             if (!dhcp_has_valid_cookie(out)) continue;
             if (expect_xid && out->xid != expect_xid) continue;
@@ -273,7 +293,7 @@ static void dhcp_send_decline_for(dhcp_if_state_t* st, uint32_t offered_ip_net) 
 }
 
 static dhcp_apply_result_t apply_offer_to_l3(l3_id_t l3_id, dhcp_packet *p, uint32_t payload_len, uint32_t xid, dhcp_if_state_t* st) {
-    l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(l3_id);
+    l3_ipv4_interface_t* v4 = l3_v4(l3_id);
     if (!v4) return DHCP_APPLY_FAILED;
     net_runtime_opts_t rt_local;
     memset(&rt_local, 0, sizeof(rt_local));
@@ -369,7 +389,7 @@ static dhcp_apply_result_t apply_offer_to_l3(l3_id_t l3_id, dhcp_packet *p, uint
     st->lease_left_ms = (uint64_t)lease_s * 1000;
     st->force_renew_seen = g_force_renew_generation;
     st->last_tick_ms = get_time();
-    l3_ipv4_interface_t* updated = l3_ipv4_find_by_id(l3_id);
+    l3_ipv4_interface_t* updated = l3_v4(l3_id);
     if (updated) {
         st->seen_epoch = updated->epoch;
         st->seen_generation = updated->generation;
@@ -395,7 +415,7 @@ static void dhcp_send_discover_for(dhcp_if_state_t* st) {
 }
 
 static void dhcp_send_renew_for(dhcp_if_state_t* st, bool new_transaction) {
-    l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(st->l3_id);
+    l3_ipv4_interface_t* v4 = l3_v4(st->l3_id);
     if (!v4) return;
     dhcp_request req;
     memset(&req, 0, sizeof(req));
@@ -419,7 +439,7 @@ static void dhcp_send_renew_for(dhcp_if_state_t* st, bool new_transaction) {
 }
 
 static void dhcp_send_rebind_for(dhcp_if_state_t* st, bool new_transaction) {
-    l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(st->l3_id);
+    l3_ipv4_interface_t* v4 = l3_v4(st->l3_id);
     if (!v4) return;
     dhcp_request req;
     memset(&req, 0, sizeof(req));
@@ -441,7 +461,7 @@ static void dhcp_send_rebind_for(dhcp_if_state_t* st, bool new_transaction) {
 }
 
 static uint32_t dhcp_send_inform_for(dhcp_if_state_t* st) {
-    l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(st->l3_id);
+    l3_ipv4_interface_t* v4 = l3_v4(st->l3_id);
     if (!v4 || !v4->ip) return 0;
     dhcp_request req;
     memset(&req, 0, sizeof(req));
@@ -464,7 +484,7 @@ static uint32_t dhcp_send_inform_for(dhcp_if_state_t* st) {
 
 static void dhcp_drop_lease_and_retry(dhcp_if_state_t* st) {
     l3_ipv4_update(st->l3_id, 0, 0, 0, IPV4_CFG_DHCP, NULL);
-    l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(st->l3_id);
+    l3_ipv4_interface_t* v4 = l3_v4(st->l3_id);
     if (v4) {
         st->seen_epoch = v4->epoch;
         st->seen_generation = v4->generation;
@@ -662,7 +682,7 @@ static void tick_timers() {
 static void maybe_send_inform() {
     for (int i = 0; i < g_if_count; i++) {
         if (!g_if[i].needs_inform) continue;
-        l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(g_if[i].l3_id);
+        l3_ipv4_interface_t* v4 = l3_v4(g_if[i].l3_id);
         if (!v4 || v4->mode != IPV4_CFG_STATIC || !v4->ip) {
             g_if[i].needs_inform = false;
             continue;
@@ -725,22 +745,21 @@ int dhcp_daemon_entry(int argc, char* argv[]) {
         g_dhcp_rekick = 0;
         irq_restore(irq);
 
-        ensure_inventory();
+        bool active_work = !ensure_inventory();
         tick_timers();
 
         for (int i = 0; i < g_if_count; i++) {
-            l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(g_if[i].l3_id);
+            l3_ipv4_interface_t* v4 = l3_v4(g_if[i].l3_id);
             if (!v4 || v4->mode != IPV4_CFG_DHCP || !g_if[i].sock) continue;
             fsm_once_for(&g_if[i]);
         }
         maybe_send_inform();
 
-        bool active_work = false;
         uint32_t sleep_ms = DHCP_IDLE_TICK_MS;
         if (g_dhcp_rekick) sleep_ms = DHCP_ACTIVE_TICK_MS;
         for (int i = 0; i < g_if_count; i++) {
             dhcp_if_state_t* st = &g_if[i];
-            l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(st->l3_id);
+            l3_ipv4_interface_t* v4 = l3_v4(st->l3_id);
             if (!ipv4_l3_is_active(v4)) continue;
             if (st->needs_inform) {
                 active_work = true;

@@ -53,12 +53,9 @@ static bool socket_bind_normalize_spec(SockBindSpec* spec) {
 
     if (spec->kind == BIND_L3) {
         if (!spec->l3_id) return false;
-        l3_ipv4_interface_t *v4 = l3_ipv4_find_by_id(spec->l3_id);
-        l3_ipv6_interface_t *v6 = l3_ipv6_find_by_id(spec->l3_id);
-        if (!v4 && !v6) return false;
-        if (!spec->ver) spec->ver = v6 ? IP_VER6 : IP_VER4;
-        if ((spec->ver == IP_VER4 && !v4) || (spec->ver == IP_VER6 && !v6)) return false;
-        if (spec->ver != IP_VER4 && spec->ver != IP_VER6) return false;
+        ip_version_t ver = l3_ip_version(spec->l3_id);
+        if (!ver || (spec->ver && spec->ver != ver)) return false;
+        spec->ver = ver;
         spec->ifindex = 0;
         memset(spec->ip, 0, sizeof(spec->ip));
         return true;
@@ -125,43 +122,39 @@ static bool socket_bind_normalize_spec(SockBindSpec* spec) {
     return false;
 }
 
-bool socket_bind_prepare_spec(SockBindSpec* spec, protocol_t protocol) {
+bool socket_bind_prepare_spec(SockBindSpec* spec, protocol_t protocol, SockOptFlags options) {
     if (!spec || (protocol != PROTO_TCP && protocol != PROTO_UDP)) return false;
     if (!socket_bind_normalize_spec(spec)) return false;
 
     if (spec->kind == BIND_ANY || spec->kind == BIND_ANY4 || spec->kind == BIND_ANY6) return true;
-    if (spec->kind == BIND_L2) {
-        l2_interface_t* l2 = l2_interface_find_by_index(spec->ifindex);
-        return l2_interface_is_operational(l2);
-    }
-
-    if (spec->kind == BIND_L3) {
-        if (spec->ver == IP_VER4) {
-            l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(spec->l3_id);
-            if (!v4 || !v4->l2 || (protocol == PROTO_TCP ? !ipv4_l3_is_ready(v4) : !ipv4_l3_is_active(v4))) return false;
-            spec->ifindex = v4->l2->ifindex;
-            return true;
+    bool no_carrier = (options & SOCK_OPT_BIND_NO_CARRIER) != 0;
+    l2_interface_t* l2 = 0;
+    if (spec->kind == BIND_L2) l2 = l2_interface_find_by_index(spec->ifindex);
+    else if (spec->ver == IP_VER4) {
+        l3_ipv4_interface_t* v4;
+        if (spec->kind == BIND_L3) v4 = l3_v4(spec->l3_id);
+        else {
+            uint32_t ip;
+            memcpy(&ip, spec->ip, sizeof(ip));
+            v4 = l3_ipv4_find_by_ip(ip);
         }
-        l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(spec->l3_id);
-        if (!v6 || !v6->l2 || (protocol == PROTO_TCP ? !ipv6_l3_is_tcp_usable(v6) : !ipv6_l3_is_ready(v6))) return false;
-        spec->ifindex = v6->l2->ifindex;
-        return true;
-    }
-
-    if (spec->ver == IP_VER4) {
-        uint32_t ip = 0;
-        memcpy(&ip, spec->ip, 4);
-        l3_ipv4_interface_t* v4 = l3_ipv4_find_by_ip(ip);
-        if (!v4 || !v4->l2 || (protocol == PROTO_TCP ? !ipv4_l3_is_ready(v4) : !ipv4_l3_is_active(v4))) return false;
+        if (!v4 || v4->mode == IPV4_CFG_DISABLED || (protocol == PROTO_TCP && !v4->ip)) return false;
+        l2 = v4->l2;
         spec->l3_id = v4->l3_id;
-        spec->ifindex = v4->l2->ifindex;
-        return true;
+    } else {
+        l3_ipv6_interface_t* v6 = spec->kind == BIND_L3 ? l3_v6(spec->l3_id) : l3_ipv6_find_by_ip(spec->ip);
+        if (!v6 || v6->cfg == IPV6_CFG_DISABLE || ipv6_is_unspecified(v6->ip) || ipv6_is_placeholder_gua(v6->ip)) return false;
+        if (v6->dad_state != IPV6_DAD_OK) return false;
+        l2 = v6->l2;
+        spec->l3_id = v6->l3_id;
     }
 
-    l3_ipv6_interface_t* v6 = l3_ipv6_find_by_ip(spec->ip);
-    if (!v6 || !v6->l2 || (protocol == PROTO_TCP ? !ipv6_l3_is_tcp_usable(v6) : !ipv6_l3_is_ready(v6))) return false;
-    spec->l3_id = v6->l3_id;
-    spec->ifindex = v6->l2->ifindex;
+    if (!l2 || !l2->is_up || (!no_carrier && !l2->carrier_up)) return false;
+    if (l2->parent_ifindex) {
+        l2_interface_t* parent = l2_interface_find_by_index(l2->parent_ifindex);
+        if (!parent || !parent->is_up || (!no_carrier && !parent->carrier_up)) return false;
+    }
+    spec->ifindex = l2->ifindex;
     return true;
 }
 
@@ -208,7 +201,7 @@ static bool socket_bind_specs_overlap(const SockBindSpec* a, const SockBindSpec*
     return a->ifindex && b->ifindex && a->ifindex == b->ifindex;
 }
 
-static bool socket_bind_insert_prepared(ksocket_t* socket, protocol_t protocol, const SockBindSpec* spec, uint16_t port, uint32_t options, bool allow_reuse, socket_bind_token_t* out_token) {
+static bool socket_bind_insert_prepared(ksocket_t* socket, protocol_t protocol, const SockBindSpec* spec, uint16_t port, SockOptFlags options, bool allow_reuse, socket_bind_token_t* out_token) {
     if (!bind_ready) {
         irq_flags_t init_irq = irq_save_disable();
         if (!bind_ready) {
@@ -228,7 +221,7 @@ static bool socket_bind_insert_prepared(ksocket_t* socket, protocol_t protocol, 
     if (options & SOCK_OPT_REUSEADDR) flags |= SOCKET_BIND_FLAG_REUSEADDR;
     if (protocol == PROTO_UDP && (options & SOCK_OPT_REUSEPORT)) flags |= SOCKET_BIND_FLAG_REUSEPORT;
     irq_flags_t irq = irq_save_disable();
-    if (bind_used == SOCKET_BIND_MAX) {
+    if (socket_core_is_closing(socket) || bind_used == SOCKET_BIND_MAX) {
         irq_restore(irq);
         return false;
     }
@@ -305,10 +298,10 @@ static bool socket_bind_insert_prepared(ksocket_t* socket, protocol_t protocol, 
     return true;
 }
 
-bool socket_bind_insert(ksocket_t* socket, protocol_t protocol, SockBindSpec* spec, uint16_t port, uint32_t options, bool allow_reuse, socket_bind_token_t* out_token) {
+bool socket_bind_insert(ksocket_t* socket, protocol_t protocol, SockBindSpec* spec, uint16_t port, SockOptFlags options, bool allow_reuse, socket_bind_token_t* out_token) {
     if (out_token) *out_token = 0;
     if (!socket || !spec || !port) return false;
-    if (!socket_bind_prepare_spec(spec, protocol)) return false;
+    if (!socket_bind_prepare_spec(spec, protocol, options)) return false;
     return socket_bind_insert_prepared(socket, protocol, spec, port, options, allow_reuse, out_token);
 }
 
@@ -429,9 +422,9 @@ void socket_bind_udp_set_remote(socket_bind_token_t token, const net_l4_endpoint
     irq_restore(irq);
 }
 
-int32_t socket_bind_alloc_ephemeral(ksocket_t* socket, protocol_t protocol, SockBindSpec* spec, uint32_t options, socket_bind_token_t* out_token) {
+int32_t socket_bind_alloc_ephemeral(ksocket_t* socket, protocol_t protocol, SockBindSpec* spec, SockOptFlags options, socket_bind_token_t* out_token) {
     if (out_token) *out_token = 0;
-    if (!socket || !spec || !socket_bind_prepare_spec(spec, protocol)) return -1;
+    if (!socket || !spec || !socket_bind_prepare_spec(spec, protocol, options)) return -1;
 
     irq_flags_t irq = irq_save_disable();
     bool full = bind_ready && bind_used == SOCKET_BIND_MAX;
@@ -455,15 +448,14 @@ int32_t socket_bind_alloc_ephemeral(ksocket_t* socket, protocol_t protocol, Sock
     return -1;
 }
 
-int32_t socket_bind_alloc_ephemeral_l3(ksocket_t* socket, protocol_t protocol, l3_id_t l3_id, uint32_t options, SockBindSpec* out_spec, socket_bind_token_t* out_token) {
+int32_t socket_bind_alloc_ephemeral_l3(ksocket_t* socket, protocol_t protocol, l3_id_t l3_id, SockOptFlags options, SockBindSpec* out_spec, socket_bind_token_t* out_token) {
     if (!socket || !l3_id || !out_spec) return -1;
 
     SockBindSpec spec;
     memset(&spec, 0, sizeof(spec));
     spec.kind = BIND_L3;
-    if (l3_ipv4_find_by_id(l3_id)) spec.ver = IP_VER4;
-    else if (l3_ipv6_find_by_id(l3_id)) spec.ver = IP_VER6;
-    else return -1;
+    spec.ver = l3_ip_version(l3_id);
+    if (!spec.ver) return -1;
     spec.l3_id = l3_id;
 
     int32_t port = socket_bind_alloc_ephemeral(socket, protocol, &spec, options, out_token);
@@ -635,13 +627,7 @@ static bool socket_bind_build_tx_opts(const SockBindSpec* spec, ip_version_t ver
         }
     } else if (normal.kind != BIND_L3) return false;
 
-    if (ver == IP_VER4) {
-        l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(l3_id);
-        if (!v4 || !v4->l2) return false;
-    } else {
-        l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(l3_id);
-        if (!v6 || !v6->l2) return false;
-    }
+    if (!l3_interface_l2(l3_id, NULL, NULL)) return false;
     tx->scope = IP_TX_BOUND_L3;
     tx->target.l3_id = l3_id;
     *hint = tx;

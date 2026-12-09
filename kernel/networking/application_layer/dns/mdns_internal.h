@@ -65,7 +65,7 @@ extern mdns_link_state_t g_mdns_host_link[MAX_L2_INTERFACES];
 extern mdns_service_t g_mdns_services[MDNS_MAX_SERVICES];
 
 bool mdns_has_work(void);
-void mdns_reprobe(uint32_t l2_mask);
+void mdns_network_changed(uint32_t l2_mask, uint32_t retained_mask);
 void mdns_responder_tick_multi(const mdns_tx_target_t *targets, uint32_t target_count);
 void mdns_rx(socket_handle_t sock, l3_id_t l3_id, ip_version_t ver, const uint8_t *mcast_ip, const uint8_t *pkt, uint32_t pkt_len, const net_l4_endpoint *src);
 

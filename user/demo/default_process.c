@@ -55,7 +55,7 @@ int img_example() {
 }
 
 int net_example() {
-    socket_handle_t sock = socket_create(PROTO_UDP, NULL);
+    socket_handle_t sock = socket_create(SOCKET_KIND_UDP, PROTO_UDP, NULL);
     print("Created socket");
     SockBindSpec spec = {};
     spec.kind = BIND_IP;
@@ -92,10 +92,7 @@ int net_example() {
 
 int net_ctrl_example() {
     //create ctrl socket
-    SocketOptions opt = {};
-    opt.special_kind = SOCKET_SPECIAL_CTRL;
-    opt.flags = SOCK_OPT_SPECIAL;
-    socket_handle_t sock = socket_create(PROTO_NONE, &opt);
+    socket_handle_t sock = socket_create(SOCKET_KIND_CTRL, PROTO_NONE, 0);
     if (!sock) return -1;
 
     //create a REQUEST to get ADDR

@@ -5,9 +5,6 @@
 
 class LoopbackDriver : public NetDriver {
 public:
-    LoopbackDriver();
-    ~LoopbackDriver() override;
-
     bool init_at(uint64_t pci_addr, uint32_t irq_base_vector) override;
     netpkt_t* handle_receive_packet() override;
     void enable_verbose() override;
@@ -19,9 +16,4 @@ public:
     uint32_t get_speed_mbps() const override;
     uint8_t get_duplex() const override;
 
-private:
-    netpkt_t* rxq[256];
-    uint16_t rx_head;
-    uint16_t rx_tail;
-    char hw_name[16];
 };

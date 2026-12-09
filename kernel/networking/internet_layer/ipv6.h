@@ -28,7 +28,7 @@ typedef struct __attribute__((packed)) {
 } ipv6_hdr_t;
 
 bool ipv6_send_packet(const uint8_t dst[16], uint8_t next_header, netpkt_t* pkt, const ip_tx_opts_t* opts, uint8_t hop_limit, uint8_t dontfrag, uint8_t dontroute);
-bool ipv6_skip_ext_headers(const netpkt_t* pkt, uint8_t* nh, uint32_t* l4_off, uint32_t* l4_len, bool stop_at_fragment, bool* router_alert);
+bool ipv6_scan_ext_headers(const netpkt_t* pkt, uint32_t end, uint32_t* off, uint8_t* nh, uint32_t* nh_off, bool* router_alert, bool quote);
 void ipv6_input(uint8_t ifindex, netpkt_t* pkt, const uint8_t src_mac[6]);
 
 #ifdef __cplusplus

@@ -20,7 +20,7 @@ static void ipv4_rt_bump(ipv4_rt_table_t* t) {
 bool ipv4_tx_plan_valid(const ipv4_tx_plan_t* plan) {
     if (!plan || !plan->l3_id) return false;
 
-    l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(plan->l3_id);
+    l3_ipv4_interface_t* v4 = l3_v4(plan->l3_id);
     if (!ipv4_l3_is_ready(v4)) return false;
     if (v4->epoch != plan->l3_epoch) return false;
     return v4->ip == plan->src_ip;
@@ -28,7 +28,7 @@ bool ipv4_tx_plan_valid(const ipv4_tx_plan_t* plan) {
 
 bool ipv4_tx_plan_onlink(const ipv4_tx_plan_t* plan, uint32_t dst) {
     if (!ipv4_tx_plan_valid(plan)) return false;
-    l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(plan->l3_id);
+    l3_ipv4_interface_t* v4 = l3_v4(plan->l3_id);
     if (ipv4_is_loopback(dst)) return v4->is_localhost;
     if (ipv4_is_multicast(dst) || ipv4_is_limited_broadcast(dst) || dst == v4->broadcast) return true;
     return v4->mask && (dst & v4->mask) == (v4->ip & v4->mask);
@@ -39,11 +39,13 @@ bool ipv4_build_tx_plan(uint32_t dst, const ip_tx_opts_t* hint, ipv4_tx_plan_t* 
     out->l3_id = 0;
     out->l3_epoch = 0;
     out->src_ip = 0;
+    bool multicast = ipv4_is_multicast(dst);
+    bool dst_loopback = ipv4_is_loopback(dst);
 
     if (hint && hint->scope == IP_TX_BOUND_L3) {
         l3_id_t id = hint->target.l3_id;
-        l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(id);
-        if (!ipv4_l3_is_ready(v4) || ipv4_is_loopback(dst) != v4->is_localhost) return false;
+        l3_ipv4_interface_t* v4 = l3_v4(id);
+        if (!ipv4_l3_is_ready(v4) || (!multicast && dst_loopback != v4->is_localhost)) return false;
         out->l3_id = id;
         out->l3_epoch = v4->epoch;
         out->src_ip = v4->ip;
@@ -55,6 +57,7 @@ bool ipv4_build_tx_plan(uint32_t dst, const ip_tx_opts_t* hint, ipv4_tx_plan_t* 
         l2_interface_t* l2 = l2_interface_find_by_index(hint->target.ifindex);
         if (!l2 || !l2->is_up) return false;
         ifindex = l2->ifindex;
+        if (multicast && l2->link_kind == NET_LINK_LOOPBACK) dst_loopback = true;
     }
 
     l3_id_t chosen = 0;
@@ -66,7 +69,7 @@ bool ipv4_build_tx_plan(uint32_t dst, const ip_tx_opts_t* hint, ipv4_tx_plan_t* 
             if (!l2 || !l2->is_up) continue;
             for (int slot = 0; slot < MAX_IPV4_PER_INTERFACE; slot++) {
                 l3_ipv4_interface_t* v4 = l2->l3_v4[slot];
-                if (!ipv4_l3_is_ready(v4) || ipv4_is_loopback(dst) != v4->is_localhost) continue;
+                if (!ipv4_l3_is_ready(v4) || dst_loopback != v4->is_localhost) continue;
                 chosen = v4->l3_id;
                 break;
             }
@@ -74,8 +77,8 @@ bool ipv4_build_tx_plan(uint32_t dst, const ip_tx_opts_t* hint, ipv4_tx_plan_t* 
         if (!chosen) return false;
     }
 
-    l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(chosen);
-    if (!ipv4_l3_is_ready(v4) || ipv4_is_loopback(dst) != v4->is_localhost) return false;
+    l3_ipv4_interface_t* v4 = l3_v4(chosen);
+    if (!ipv4_l3_is_ready(v4) || dst_loopback != v4->is_localhost) return false;
 
     out->l3_id = chosen;
     out->l3_epoch = v4->epoch;
@@ -204,6 +207,7 @@ bool ipv4_rt_pick_best_l3(uint32_t dst, uint8_t ifindex, l3_id_t* out_l3){
     int best_pl = -1;
     int best_cost = 0x7FFFFFFF;
     l3_id_t best_l3 = 0;
+    bool multicast = ipv4_is_multicast(dst);
     bool dst_loopback = ipv4_is_loopback(dst);
     uint8_t first = ifindex ? ifindex : 1;
     uint8_t last = ifindex ? ifindex : MAX_L2_INTERFACES;
@@ -214,7 +218,7 @@ bool ipv4_rt_pick_best_l3(uint32_t dst, uint8_t ifindex, l3_id_t* out_l3){
 
         for (int slot = 0; slot < MAX_IPV4_PER_INTERFACE; slot++) {
             l3_ipv4_interface_t* x = l2->l3_v4[slot];
-            if (!ipv4_l3_is_ready(x) || dst_loopback != x->is_localhost) continue;
+            if (!ipv4_l3_is_ready(x) || (dst_loopback != x->is_localhost && !(ifindex && multicast && x->is_localhost))) continue;
 
             int pl_conn = -1;
             if (x->mask){
@@ -248,7 +252,7 @@ bool ipv4_rt_pick_best_l3(uint32_t dst, uint8_t ifindex, l3_id_t* out_l3){
             }
         }
     }
-    if (best_pl < 0) return false;
+    if (!best_l3 || (best_pl < 0 && !multicast)) return false;
     if (out_l3) *out_l3 = best_l3;
     return true;
 }

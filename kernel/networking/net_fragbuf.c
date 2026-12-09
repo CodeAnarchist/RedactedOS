@@ -33,18 +33,18 @@ bool net_fragbuf_add(net_fragbuf_t *fb, netpkt_t *pkt, uint32_t pkt_off, uint32_
     if (!more && fb->have_last && frag_end != fb->total_len) return false;
     if (!more && fb->max_end > frag_end) return false;
 
-    uint32_t need_blocks = (frag_end + 7u) / 8u;
+    uint32_t need_blocks = ALIGN_UP((uint64_t)frag_end, 8) / 8;
     if (!fb->blocks) {
-        fb->block_count = (fb->max_len + 7u) / 8u;
-        uint32_t bitmap_bytes = (fb->block_count + 7u) / 8u;
-        fb->blocks = (uint8_t*)zalloc(bitmap_bytes ? bitmap_bytes : 1u);
+        fb->block_count = ALIGN_UP((uint64_t)fb->max_len, 8) / 8;
+        uint32_t bitmap_bytes = ALIGN_UP(fb->block_count, 8) / 8;
+        fb->blocks = (uint8_t*)zalloc(bitmap_bytes);
         if (!fb->blocks) return false;
     }
     if (need_blocks > fb->block_count) return false;
 
     uint32_t start = frag_off / 8u;
     uint32_t first_byte = start / 8u;
-    uint32_t end_byte = (need_blocks + 7u) / 8u;
+    uint32_t end_byte = ALIGN_UP(need_blocks, 8) / 8;
     uint8_t first_mask = (uint8_t)(0xFF << (start & 7u));
     uint8_t last_mask = (need_blocks & 7u) ? (uint8_t)((1u << (need_blocks & 7u)) - 1) : 0xFF;
     if (first_byte < end_byte) {
@@ -54,12 +54,15 @@ bool net_fragbuf_add(net_fragbuf_t *fb, netpkt_t *pkt, uint32_t pkt_off, uint32_
         if (first_byte + 1 < end_byte && (fb->blocks[end_byte-1] & last_mask)) return false;
     }
 
-    if (frag_len && fb->cap < frag_off + frag_len) {
-        uint32_t new_cap = ((frag_off + frag_len + fb->step - 1u) / fb->step) * fb->step;
-        if (new_cap < fb->step) new_cap = fb->step;
-        if (new_cap > fb->max_len) new_cap = fb->max_len;
+    if (frag_len && fb->cap < frag_end) {
+        uint64_t new_cap = ((uint64_t)frag_end + fb->step - 1u) / fb->step * fb->step;
+        if (new_cap < (uint64_t)fb->cap*2) new_cap = (uint64_t)fb->cap*2;
+        uint32_t limit = fb->max_len;
+        if (!more) limit = frag_end;
+        else if (fb->have_last) limit = fb->total_len;
+        if (new_cap > limit) new_cap = limit;
 
-        uint8_t *new_data = fb->data ? (uint8_t*)reallocate(fb->data, new_cap) : (uint8_t*)zalloc(new_cap);
+        uint8_t *new_data = (uint8_t*)reallocate(fb->data, new_cap);
         if (!new_data) return false;
         fb->data = new_data;
         fb->cap = new_cap;
@@ -86,16 +89,16 @@ bool net_fragbuf_add(net_fragbuf_t *fb, netpkt_t *pkt, uint32_t pkt_off, uint32_
 
 bool net_fragbuf_complete(const net_fragbuf_t *fb) {
     if (!fb || !fb->have_last || !fb->blocks) return false;
-    uint32_t need = (fb->total_len + 7u) / 8u;
+    uint32_t need = ALIGN_UP((uint64_t)fb->total_len, 8) / 8;
     if (need > fb->block_count) return false;
     return fb->filled_blocks == need;
 }
 
 netpkt_t* net_fragbuf_take_packet(net_fragbuf_t *fb) {
     if (!net_fragbuf_complete(fb)) return NULL;
-    netpkt_t *pkt = netpkt_wrap((uintptr_t)fb->data, fb->total_len, 0, fb->total_len, NULL, NULL);
+    netpkt_t *pkt = fb->data ? netpkt_wrap((uintptr_t)fb->data, fb->total_len, 0, fb->total_len, NULL, NULL) : netpkt_alloc(0,0,0);
     if (!pkt) return NULL;
     fb->data = NULL;
-    fb->cap = 0;
+    net_fragbuf_free(fb);
     return pkt;
 }

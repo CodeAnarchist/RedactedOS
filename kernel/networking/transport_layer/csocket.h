@@ -1,15 +1,13 @@
 #pragma once
 
-#include "types.h"
 #include "net/network_types.h"
 #include "net/socket_types.h"
-#include "networking/transport_layer/socket_core.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-socket_handle_t create_socket(protocol_t protocol, const SocketOptions* extra);
+socket_handle_t create_socket(SocketKind kind, protocol_t protocol, const SocketOptions* extra);
 int32_t bind_socket(socket_handle_t handle, const SockBindSpec* spec, uint16_t port);
 int32_t connect_socket(socket_handle_t handle, const net_l4_endpoint* dst);
 

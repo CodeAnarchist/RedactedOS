@@ -4,12 +4,18 @@
 uint32_t tcp_ooo_global_bytes;
 uint32_t tcp_ooo_global_segs;
 uint32_t tcp_tx_global_bytes;
+uint32_t tcp_nagle_global_bytes;
 tcp_stats_t tcp_stats;
 
 uint32_t tcp_clamp_rcvbuf(uint32_t size) {
     if (!size) size = TCP_DEFAULT_RCV_BUF;
     if (size < TCP_RCV_BUF_MIN) size = TCP_RCV_BUF_MIN;
     if (size > TCP_RCV_BUF_MAX) size = TCP_RCV_BUF_MAX;
+    return size;
+}
+
+uint32_t tcp_clamp_sndbuf(uint32_t size) {
+    if (!size || size > TCP_TX_MAX_BYTES_PER_FLOW) size = TCP_TX_MAX_BYTES_PER_FLOW;
     return size;
 }
 
@@ -27,16 +33,20 @@ void tcp_account_ooo_remove(uint32_t bytes, uint32_t segs) {
 
 void tcp_account_tx_add(tcp_flow_t *flow, uint32_t bytes) {
     if (!flow || !bytes) return;
+    irq_flags_t irq = irq_save_disable();
     flow->tx.queued_bytes += bytes;
     tcp_tx_global_bytes += bytes;
+    irq_restore(irq);
 }
 
 void tcp_account_tx_remove(tcp_flow_t *flow, uint32_t bytes) {
     if (!flow || !bytes) return;
+    irq_flags_t irq = irq_save_disable();
     if (flow->tx.queued_bytes >= bytes) flow->tx.queued_bytes -= bytes;
     else flow->tx.queued_bytes = 0;
     if (tcp_tx_global_bytes >= bytes) tcp_tx_global_bytes -= bytes;
     else tcp_tx_global_bytes = 0;
+    irq_restore(irq);
 }
 
 tcp_admit_result_t tcp_admit_ooo(tcp_flow_t *flow, uint32_t increase, uint32_t remaining_nodes) {
@@ -70,6 +80,7 @@ tcp_admit_result_t tcp_admit_syn(struct ksocket* listener, ip_version_t ver, con
 
     irq_flags_t irq = irq_save_disable();
     uint32_t active_count = tcp_active_count;
+    uint32_t flow_count = tcp_flow_count;
     for (uint16_t n = 0; n < active_count; n++) {
         uint16_t slot = tcp_active_flows[n];
         tcp_flow_t* flow = slot < MAX_TCP_FLOWS ? tcp_flows[slot] : NULL;
@@ -81,9 +92,9 @@ tcp_admit_result_t tcp_admit_syn(struct ksocket* listener, ip_version_t ver, con
     }
     irq_restore(irq);
 
-    if (active_count >= MAX_TCP_FLOWS) return TCP_ADMIT_FLOW_TABLE_FULL;
+    if (flow_count >= MAX_TCP_FLOWS) return TCP_ADMIT_FLOW_TABLE_FULL;
 
-    uint32_t available = MAX_TCP_FLOWS - active_count;
+    uint32_t available = MAX_TCP_FLOWS - flow_count;
     if (available <= TCP_FLOW_CONTROL_RESERVE) return TCP_ADMIT_FLOW_RESERVE;
 
     uint32_t usable = available - TCP_FLOW_CONTROL_RESERVE;

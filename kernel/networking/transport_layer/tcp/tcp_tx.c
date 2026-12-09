@@ -1,4 +1,5 @@
 #include "tcp_internal.h"
+#include "networking/transport_layer/socket_core.h"
 #include "exceptions/irq.h"
 
 const uint8_t *tcp_tx_seg_payload_ptr(const tcp_tx_seg_t *seg) {
@@ -13,6 +14,7 @@ const uint8_t *tcp_tx_seg_payload_ptr(const tcp_tx_seg_t *seg) {
 
 void tcp_tx_seg_clear(tcp_flow_t *flow, tcp_tx_seg_t *seg) {
     if (!seg) return;
+    if (flow && seg->first_sent_valid && flow->timer.user_timeout_oldest_valid && flow->timer.user_timeout_oldest_sent_ms == seg->first_sent_ms) flow->timer.user_timeout_oldest_valid = 0;
 
     uint32_t len = seg->len;
     if (seg->rtt_sample && flow) flow->tx.rtt_sample_pending = 0;
@@ -85,13 +87,17 @@ static uint32_t tcp_nagle_threshold(tcp_flow_t *flow) {
     return threshold;
 }
 
-static uint64_t tcp_emit_data(tcp_flow_t *flow, const uint8_t *payload, uint64_t payload_len, uint8_t push_partial, tcp_tx_force_t force) {
+static uint64_t tcp_emit_data(tcp_flow_t *flow, const uint8_t *payload, uint64_t payload_len, uint8_t push_partial, tcp_tx_force_t force, bool from_nagle) {
     if (!flow || (!payload && payload_len)) return 0;
-    if (flow->base.state != TCP_ESTABLISHED && flow->base.state != TCP_CLOSE_WAIT) return 0;
 
     bool persist_probe = (force & TCP_TX_PERSIST_PROBE) != 0;
     bool bypass_nagle = (force & (TCP_TX_BYPASS_NAGLE | TCP_TX_PERSIST_PROBE | TCP_TX_FIN_FLUSH)) != 0;
     bool bypass_sws = (force & (TCP_TX_BYPASS_SWS | TCP_TX_PERSIST_PROBE | TCP_TX_FIN_FLUSH)) != 0;
+    irq_flags_t initial_irq = irq_save_disable();
+    if (flow->base.retired || (flow->tx.fin_tx_pending && !from_nagle) || (flow->base.state != TCP_ESTABLISHED && flow->base.state != TCP_CLOSE_WAIT)) {
+        irq_restore(initial_irq);
+        return 0;
+    }
     uint32_t mss = tcp_nagle_threshold(flow);
 
     uint64_t initial_flight = TCP_SEQ_GT(flow->tx.snd_nxt, flow->tx.snd_una) ? flow->tx.snd_nxt - flow->tx.snd_una : 0;
@@ -105,6 +111,7 @@ static uint64_t tcp_emit_data(tcp_flow_t *flow, const uint8_t *payload, uint64_t
         }
     }
 
+    irq_restore(initial_irq);
     uint64_t remaining = payload_len;
     uint64_t sent_bytes = 0;
 
@@ -126,7 +133,9 @@ static uint64_t tcp_emit_data(tcp_flow_t *flow, const uint8_t *payload, uint64_t
 
         uint32_t tx_limit = flow->tx.queued_limit ? flow->tx.queued_limit : TCP_TX_MAX_BYTES_PER_FLOW;
         uint32_t flow_room = tx_limit > flow->tx.queued_bytes ? tx_limit - flow->tx.queued_bytes : 0;
-        uint32_t global_room = tcp_tx_global_bytes < TCP_TX_MAX_BYTES_GLOBAL ? TCP_TX_MAX_BYTES_GLOBAL - tcp_tx_global_bytes : 0;
+        uint32_t global_used = tcp_tx_global_bytes + tcp_nagle_global_bytes - (from_nagle ? flow->tx.nagle_len : 0);
+        uint32_t global_room = global_used < TCP_TX_MAX_BYTES_GLOBAL ? TCP_TX_MAX_BYTES_GLOBAL - global_used : 0;
+        if (!from_nagle && flow->tx.nagle_len) break;
         if (!flow_room) {
             tcp_stats.tx_block_flow_bytes++;
             break;
@@ -158,22 +167,49 @@ static uint64_t tcp_emit_data(tcp_flow_t *flow, const uint8_t *payload, uint64_t
         uint32_t seg_len = candidate;
         if (!seg_len) break;
 
-        tcp_tx_seg_t *seg = tcp_alloc_tx_seg(flow, TCP_TX_CONTROL_RESERVE_SEGS);
-        if (!seg) {
-            tcp_stats.tx_block_flow_segs++;
-            break;
-        }
-
         netpkt_t *payload_pkt = netpkt_alloc(seg_len, 0, 0);
         uint8_t *payload_dst = payload_pkt ? (uint8_t*)netpkt_put(payload_pkt, seg_len) : NULL;
         if (!payload_dst) {
             if (payload_pkt) netpkt_unref(payload_pkt);
-            tcp_tx_seg_clear(flow, seg);
             break;
         }
 
         memcpy(payload_dst, payload + sent_bytes, seg_len);
 
+        irq_flags_t irq = irq_save_disable();
+        tx_limit = tcp_clamp_sndbuf(flow->tx.queued_limit);
+        in_flight = TCP_SEQ_GT(flow->tx.snd_nxt, flow->tx.snd_una) ? flow->tx.snd_nxt - flow->tx.snd_una : 0;
+        wnd = flow->tx.snd_wnd;
+        mss = tcp_nagle_threshold(flow);
+        cwnd = flow->tx.cwnd ? flow->tx.cwnd : mss;
+        uint32_t eff_wnd = wnd < cwnd ? wnd : cwnd;
+        bool wnd_ok = persist_probe ? !wnd && !in_flight && seg_len == 1 : in_flight < eff_wnd && seg_len <= eff_wnd - in_flight;
+        global_used = tcp_tx_global_bytes + tcp_nagle_global_bytes - (from_nagle ? flow->tx.nagle_len : 0);
+        if (flow->base.retired || (flow->base.state != TCP_ESTABLISHED && flow->base.state != TCP_CLOSE_WAIT) ||
+            !wnd_ok || seg_len > mss || (!from_nagle && (flow->tx.nagle_len || flow->tx.fin_tx_pending)) ||
+            (!bypass_nagle && !flow->tx.nodelay && in_flight && seg_len < mss) ||
+            (flow->tx.cork && !(force & (TCP_TX_FIN_FLUSH | TCP_TX_PERSIST_PROBE | TCP_TX_BYPASS_SWS)) && seg_len < mss) || flow->tx.queued_bytes >= tx_limit || seg_len > tx_limit - flow->tx.queued_bytes ||
+            global_used >= TCP_TX_MAX_BYTES_GLOBAL || seg_len > TCP_TX_MAX_BYTES_GLOBAL - global_used) {
+            irq_restore(irq);
+            netpkt_unref(payload_pkt);
+            break;
+        }
+
+        uint32_t half_wnd = ((flow->tx.snd_wnd_max ? flow->tx.snd_wnd_max : wnd) + 1) >> 1;
+        if (!bypass_sws && seg_len < mss && !(push_partial && remaining == seg_len && (bypass_nagle || flow->tx.nodelay || !in_flight)) &&
+            !(half_wnd && seg_len >= half_wnd && (bypass_nagle || flow->tx.nodelay || !in_flight))) {
+            irq_restore(irq);
+            netpkt_unref(payload_pkt);
+            break;
+        }
+
+        tcp_tx_seg_t *seg = tcp_alloc_tx_seg(flow, TCP_TX_CONTROL_RESERVE_SEGS);
+        if (!seg) {
+            tcp_stats.tx_block_flow_segs++;
+            irq_restore(irq);
+            netpkt_unref(payload_pkt);
+            break;
+        }
         seg->seq = flow->tx.snd_nxt;
         seg->len = seg_len;
         seg->pkt = payload_pkt;
@@ -198,16 +234,19 @@ static uint64_t tcp_emit_data(tcp_flow_t *flow, const uint8_t *payload, uint64_t
         if (!tcp_send_from_seg(flow, seg)) {
             if (seg->partial_sent) {
                 sent_bytes += seg_len;
+                irq_restore(irq);
                 break;
             }
             flow->tx.snd_nxt -= seg_len;
             flow->base.ctx.sequence = flow->tx.snd_nxt;
             tcp_tx_seg_clear(flow, seg);
+            irq_restore(irq);
             break;
         }
 
         sent_bytes += seg_len;
         remaining -= seg_len;
+        irq_restore(irq);
         if (persist_probe) {
             tcp_persist_start(flow);
             flow->timer.persist_timer_ms = 0;
@@ -216,19 +255,33 @@ static uint64_t tcp_emit_data(tcp_flow_t *flow, const uint8_t *payload, uint64_t
         }
     }
 
-    flow->base.ctx.sequence = flow->tx.snd_nxt;
     return sent_bytes;
 }
 
 static uint64_t tcp_nagle_append(tcp_flow_t *flow, const uint8_t *payload, uint64_t payload_len) {
-    if (!flow || (!payload && payload_len) || !payload_len) return 0;
-    if (flow->tx.nagle_flushing || flow->tx.nagle_appending) return 0;
+    irq_flags_t irq = irq_save_disable();
+    if (!flow || flow->base.retired || flow->tx.fin_tx_pending || (flow->base.state != TCP_ESTABLISHED && flow->base.state != TCP_CLOSE_WAIT) || !payload || !payload_len) {
+        irq_restore(irq);
+        return 0;
+    }
+    if (flow->tx.nagle_flushing || flow->tx.nagle_appending) {
+        irq_restore(irq);
+        return 0;
+    }
 
     flow->tx.nagle_appending = 1;
 
     uint32_t cap = tcp_nagle_threshold(flow);
+    uint32_t limit = flow->tx.queued_limit ? flow->tx.queued_limit : TCP_TX_MAX_BYTES_PER_FLOW;
+    uint32_t queued = flow->tx.queued_bytes;
+    uint32_t available = limit > queued ? limit - queued : 0;
+    if (cap > available) cap = available;
+    uint32_t global_used = tcp_tx_global_bytes + tcp_nagle_global_bytes;
+    uint32_t global_room = global_used < TCP_TX_MAX_BYTES_GLOBAL ? TCP_TX_MAX_BYTES_GLOBAL - global_used : 0;
+    if (cap > flow->tx.nagle_len && cap - flow->tx.nagle_len > global_room) cap = flow->tx.nagle_len + global_room;
     if (flow->tx.nagle_len >= cap) {
         flow->tx.nagle_appending = 0;
+        irq_restore(irq);
         return 0;
     }
 
@@ -236,6 +289,7 @@ static uint64_t tcp_nagle_append(tcp_flow_t *flow, const uint8_t *payload, uint6
         uintptr_t nb = flow->tx.nagle_buf ? (uintptr_t)reallocate((void*)flow->tx.nagle_buf, cap) : (uintptr_t)zalloc(cap);
         if (!nb) {
             flow->tx.nagle_appending = 0;
+            irq_restore(irq);
             return 0;
         }
 
@@ -244,43 +298,58 @@ static uint64_t tcp_nagle_append(tcp_flow_t *flow, const uint8_t *payload, uint6
     }
 
     uint64_t n = payload_len;
-    uint32_t room = flow->tx.nagle_cap - flow->tx.nagle_len;
+    uint32_t room = cap - flow->tx.nagle_len;
     if (n > room)n = room;
 
     memcpy((void*)(flow->tx.nagle_buf + flow->tx.nagle_len), payload, n);
     flow->tx.nagle_len += (uint32_t)n;
+    tcp_nagle_global_bytes += (uint32_t)n;
+    tcp_uto_update_zero_window(flow);
     flow->tx.nagle_appending = 0;
+    irq_restore(irq);
     tcp_daemon_kick();
     return n;
 }
 
 uint64_t tcp_flush_nagle(tcp_flow_t *flow, tcp_tx_force_t force) {
-    if (!flow || !flow->tx.nagle_len || !flow->tx.nagle_buf) return 0;
-    if (flow->tx.nagle_flushing || flow->tx.nagle_appending) return 0;
+    irq_flags_t irq = irq_save_disable();
+    if (!flow || flow->base.retired || flow->base.state == TCP_TIME_WAIT || flow->base.state == TCP_STATE_CLOSED || !flow->tx.nagle_len || !flow->tx.nagle_buf) {
+        irq_restore(irq);
+        return 0;
+    }
+    if (flow->tx.nagle_flushing || flow->tx.nagle_appending) {
+        irq_restore(irq);
+        return 0;
+    }
 
     if (flow->tx.nodelay) force = (tcp_tx_force_t)(force | TCP_TX_BYPASS_NAGLE);
-    if (flow->tx.cork && !(force & (TCP_TX_FIN_FLUSH | TCP_TX_PERSIST_PROBE | TCP_TX_BYPASS_SWS)) && flow->tx.nagle_len < tcp_nagle_threshold(flow)) return 0;
+    if (flow->tx.cork && !(force & (TCP_TX_FIN_FLUSH | TCP_TX_PERSIST_PROBE | TCP_TX_BYPASS_SWS)) && flow->tx.nagle_len < tcp_nagle_threshold(flow)) {
+        irq_restore(irq);
+        return 0;
+    }
 
     flow->tx.nagle_flushing = 1;
 
     uint32_t old_len = flow->tx.nagle_len;
-    uint64_t sent = tcp_emit_data(flow, (const uint8_t*)flow->tx.nagle_buf, old_len, flow->tx.nagle_psh, force);
+    uint64_t sent = tcp_emit_data(flow, (const uint8_t*)flow->tx.nagle_buf, old_len, flow->tx.nagle_psh, force, true);
     if (!sent) {
         flow->tx.nagle_flushing = 0;
+        irq_restore(irq);
         return 0;
     }
 
+    tcp_nagle_global_bytes -= (uint32_t)sent;
     flow->tx.sws_timer_ms = 0;
+    if (sent < old_len) memmove((void*)flow->tx.nagle_buf, (const void*)(flow->tx.nagle_buf + sent), old_len - sent);
+
     if (sent >= old_len) {
         flow->tx.nagle_len = 0;
         flow->tx.nagle_psh = 0;
-        flow->tx.nagle_flushing = 0;
-        return sent;
-    }
-
-    memmove((void*)flow->tx.nagle_buf, (const void*)(flow->tx.nagle_buf + sent), old_len - sent);
-    flow->tx.nagle_len = old_len - (uint32_t)sent;
+        if (!(force & TCP_TX_PERSIST_PROBE) && !flow->tx.fin_tx_pending) flow->timer.user_timeout_zero_window = 0;
+    } else flow->tx.nagle_len = old_len - (uint32_t)sent;
+    tcp_uto_update_zero_window(flow);
     flow->tx.nagle_flushing = 0;
+    irq_restore(irq);
     return sent;
 }
 
@@ -292,7 +361,8 @@ tcp_tx_seg_t *tcp_alloc_tx_seg(tcp_flow_t *flow, uint32_t reserve_slots){
     for (uint32_t i = 0; i < TCP_MAX_TX_SEGS; i++) {
         if (flow->tx.txq[i].used) continue;
         if (!seg) seg = &flow->tx.txq[i];
-        if (++available > reserve_slots) break;
+        available++;
+        if (available > reserve_slots) break;
     }
 
     if (!seg || available <= reserve_slots) return NULL;
@@ -307,10 +377,22 @@ bool tcp_send_flow_segment(tcp_flow_t *flow, tcp_hdr_t *hdr, const uint8_t *opts
     if (flow->base.local.ver != IP_VER4 && flow->base.local.ver != IP_VER6) return false;
     if (flow->base.remote.ver != flow->base.local.ver) return false;
 
-    ip_tx_opts_t tx;
+    ip_tx_opts_t tx = {0};
     tx.scope = IP_TX_BOUND_L3;
     tx.target.l3_id = flow->base.l3_id;
-    return tcp_send_segment(flow->base.local.ver, flow->base.local.ip, flow->base.remote.ip, hdr, opts, opts_len, payload, payload_len, &tx, flow->ip.ttl, flow->ip.dontfrag, flow->ip.dontroute);
+    tx.l3_generation = flow->base.l3_generation;
+    bool sent = tcp_send_segment(flow->base.local.ver, flow->base.local.ip, flow->base.remote.ip, hdr, opts, opts_len, payload, payload_len, &tx, flow->ip.ttl, flow->ip.dontfrag, flow->ip.dontroute);
+    if (sent) {
+        irq_flags_t irq = irq_save_disable();
+        socket_handle_t owner_handle = flow->base.owner_handle;
+        ksocket_t* socket = owner_handle ? socket_core_get(owner_handle) : flow->base.listener;
+        if (socket) {
+            socket->statistics.sent_packets++;
+            if (owner_handle) socket_core_put(socket);
+        }
+        irq_restore(irq);
+    }
+    return sent;
 }
 
 bool tcp_send_from_seg(tcp_flow_t *flow, tcp_tx_seg_t *seg){
@@ -329,6 +411,7 @@ bool tcp_send_from_seg(tcp_flow_t *flow, tcp_tx_seg_t *seg){
 
     bool arm_timer = !tx.timer_ms && !tx.retransmit_cnt;
     bool sent_any = false;
+    uint64_t first_sent_ms = 0;
     bool sample = tx.rtt_sample && !tx.retransmit_cnt && !tx.persist;
     uint32_t old_rtt_start = flow->tx.rtt_start_ms;
     uint32_t off = 0;
@@ -372,16 +455,19 @@ bool tcp_send_from_seg(tcp_flow_t *flow, tcp_tx_seg_t *seg){
             flow->timer.delayed_ack_timer_ms = 0;
             flow->timer.delayed_ack_bytes = 0;
         }
+        if (!sent_any) first_sent_ms = get_time();
         sent_any = true;
         off += chunk;
     } while (off < tx.len);
 
     if (tx.pkt) netpkt_unref(tx.pkt);
     if (sent_any && seg->used && !seg->first_sent_valid) {
-        seg->first_sent_ms = get_time();
+        seg->first_sent_ms = first_sent_ms;
         seg->first_sent_valid = 1;
+        if (flow->timer.user_timeout_oldest_valid && first_sent_ms < flow->timer.user_timeout_oldest_sent_ms) flow->timer.user_timeout_oldest_valid = 0;
     }
 
+    if (sent_any) tcp_keepalive_reset(flow);
     if (off != tx.len || !sent_any) {
         if (sample) flow->tx.rtt_start_ms = old_rtt_start;
         if (sent_any) {
@@ -394,7 +480,6 @@ bool tcp_send_from_seg(tcp_flow_t *flow, tcp_tx_seg_t *seg){
     }
     seg->partial_sent = 0;
 
-    flow->timer.keepalive_idle_ms = 0;
     if (tx.len) {
         flow->tx.data_tx_valid = 1;
         flow->tx.last_data_tx_ms = (uint32_t)get_time();
@@ -476,9 +561,9 @@ void tcp_send_ack_now(tcp_flow_t *flow){
         }
 
         uint32_t need = 2 + 8 * n;
-        uint32_t pad = (4 - (need & 3)) & 3;
+        uint32_t pad = ALIGN_UP(need, 4);
 
-        if (n && need + pad <= sizeof(opts)) {
+        if (n && pad <= sizeof(opts)) {
             opts[0] = 5;
             opts[1] = (uint8_t)need;
             uint32_t o = 2;
@@ -492,9 +577,9 @@ void tcp_send_ack_now(tcp_flow_t *flow){
                 o += 8;
             }
 
-            for (uint32_t i = 0; i < pad; i++) opts[o + i] = 1;
+            for (; o < pad; o++) opts[o] = 1;
 
-            opts_len = (uint8_t)(need + pad);
+            opts_len = pad;
         }
     }
 
@@ -515,7 +600,12 @@ void tcp_send_ack_now(tcp_flow_t *flow){
 }
 
 void tcp_try_send_pending_fin(tcp_flow_t *flow) {
-    if (!flow || !flow->tx.fin_tx_pending) return;
+    if (!flow) return;
+    irq_flags_t irq = irq_save_disable();
+    if (flow->base.retired || !flow->tx.fin_tx_pending) {
+        irq_restore(irq);
+        return;
+    }
 
     tcp_state_t next_state;
     switch (flow->base.state) {
@@ -526,13 +616,20 @@ void tcp_try_send_pending_fin(tcp_flow_t *flow) {
             next_state = TCP_LAST_ACK;
             break;
         default:
+            irq_restore(irq);
             return;
     }
 
-    if (flow->tx.nagle_len && flow->tx.snd_wnd == 0) return;
+    if (flow->tx.nagle_len && flow->tx.snd_wnd == 0) {
+        irq_restore(irq);
+        return;
+    }
     if (flow->tx.nagle_len) {
         uint64_t flushed = tcp_flush_nagle(flow, TCP_TX_FIN_FLUSH);
-        if (!flushed || flow->tx.nagle_len) return;
+        if (!flushed || flow->tx.nagle_len) {
+            irq_restore(irq);
+            return;
+        }
     }
 
     uint64_t in_flight = TCP_SEQ_GT(flow->tx.snd_nxt, flow->tx.snd_una) ? flow->tx.snd_nxt - flow->tx.snd_una : 0;
@@ -540,9 +637,15 @@ void tcp_try_send_pending_fin(tcp_flow_t *flow) {
     uint32_t cwnd = flow->tx.cwnd ? flow->tx.cwnd : (flow->tx.mss ? flow->tx.mss : TCP_DEFAULT_MSS);
     uint32_t eff_wnd = wnd < cwnd ? wnd : cwnd;
 
-    if (eff_wnd == 0 || in_flight >= eff_wnd) return;
+    if (eff_wnd == 0 || in_flight >= eff_wnd) {
+        irq_restore(irq);
+        return;
+    }
     tcp_tx_seg_t *seg = tcp_alloc_tx_seg(flow, 0);
-    if (!seg) return;
+    if (!seg) {
+        irq_restore(irq);
+        return;
+    }
 
     seg->seq = flow->tx.snd_nxt;
     seg->len = 0;
@@ -566,7 +669,7 @@ void tcp_try_send_pending_fin(tcp_flow_t *flow) {
     flow->base.ctx.expected_ack = flow->tx.snd_nxt;
     flow->base.ctx.sequence = flow->tx.snd_nxt;
     flow->tx.fin_tx_pending = 0;
-
+    flow->timer.user_timeout_zero_window = 0;
     flow->base.state = next_state;
 
     if (!tcp_send_from_seg(flow, seg)) {
@@ -575,9 +678,10 @@ void tcp_try_send_pending_fin(tcp_flow_t *flow) {
         flow->base.ctx.sequence = flow->tx.snd_nxt;
         flow->base.state = old_state;
         flow->tx.fin_tx_pending = 1;
+        tcp_uto_update_zero_window(flow);
         tcp_tx_seg_clear(flow, seg);
-        return;
     }
+    irq_restore(irq);
 }
 
 tcp_result_t tcp_flow_flush(tcp_data *flow_ctx){
@@ -656,7 +760,7 @@ tcp_result_t tcp_flow_send(tcp_data *flow_ctx){
     }
 
     if (rc == TCP_OK && flow->tx.snd_wnd > 0 && payload_len && !flow->tx.nagle_len) {
-        uint64_t n = tcp_emit_data(flow, payload_ptr, payload_len, want_push ? 1 : 0, normal_force);
+        uint64_t n = tcp_emit_data(flow, payload_ptr, payload_len, want_push ? 1 : 0, normal_force, false);
         accepted += n;
         payload_ptr += n;
         payload_len -= n;
@@ -671,9 +775,16 @@ tcp_result_t tcp_flow_send(tcp_data *flow_ctx){
     }
 
     if (rc == TCP_OK && want_fin && payload_len == 0) {
-        flow->tx.fin_tx_pending = 1;
-        if (flow->tx.nagle_len) flow->tx.nagle_psh = 1;
-        fin_queued = true;
+        irq_flags_t irq = irq_save_disable();
+        if (!flow->base.retired && (flow->base.state == TCP_ESTABLISHED || flow->base.state == TCP_CLOSE_WAIT)) {
+            flow->tx.fin_tx_pending = 1;
+            if (flow->tx.nagle_len) flow->tx.nagle_psh = 1;
+            tcp_uto_update_zero_window(flow);
+            fin_queued = true;
+        } else rc = TCP_INVALID;
+        irq_restore(irq);
+    }
+    if (fin_queued) {
         if (flow->tx.nagle_len && flow->tx.snd_wnd > 0 && !tcp_flush_nagle(flow, TCP_TX_FIN_FLUSH)) tcp_daemon_kick();
         tcp_try_send_pending_fin(flow);
         if (flow->tx.fin_tx_pending) tcp_daemon_kick();
@@ -706,13 +817,18 @@ tcp_result_t tcp_flow_close(tcp_data *flow_ctx){
     if (!flow) return TCP_INVALID;
 
     tcp_result_t rc = TCP_INVALID;
-    if (flow->base.state == TCP_ESTABLISHED || flow->base.state == TCP_CLOSE_WAIT) {
+    irq_flags_t irq = irq_save_disable();
+    if (!flow->base.retired && (flow->base.state == TCP_ESTABLISHED || flow->base.state == TCP_CLOSE_WAIT)) {
         flow->tx.fin_tx_pending = 1;
         if (flow->tx.nagle_len) flow->tx.nagle_psh = 1;
+        tcp_uto_update_zero_window(flow);
+        rc = TCP_OK;
+    }
+    irq_restore(irq);
+    if (rc == TCP_OK) {
         if (flow->tx.nagle_len && flow->tx.snd_wnd > 0 && !tcp_flush_nagle(flow, TCP_TX_FIN_FLUSH)) tcp_daemon_kick();
         tcp_try_send_pending_fin(flow);
         if (flow->tx.fin_tx_pending) tcp_daemon_kick();
-        rc = TCP_OK;
     }
 
     tcp_flow_put(flow);

@@ -213,15 +213,10 @@ bool dns_wire_parse_rdata(const uint8_t *msg, uint32_t msg_len, const dns_rr_vie
     out->section = rr->section;
 
     const uint8_t *rdata = msg + rr->rdata_off;
-    if (rr->type == DNS_TYPE_A) {
-        if (rr->rdlen != 4)return false;
-        memcpy(out->addr, rdata, 4);
-        return true;
-    }
-
-    if (rr->type == DNS_TYPE_AAAA) {
-        if (rr->rdlen != 16)return false;
-        memcpy(out->addr, rdata, 16);
+    if (rr->type == DNS_TYPE_A || rr->type == DNS_TYPE_AAAA) {
+        uint32_t addr_len = rr->type == DNS_TYPE_A ? 4 : 16;
+        if (rr->rdlen != addr_len) return false;
+        memcpy(out->addr, rdata, addr_len);
         return true;
     }
 
@@ -273,9 +268,8 @@ bool dns_wire_record_equal(const dns_record_t *a, const dns_record_t *b) {
 
     switch (a->type) {
     case DNS_TYPE_A:
-        return memcmp(a->addr, b->addr, 4) == 0;
     case DNS_TYPE_AAAA:
-        return memcmp(a->addr, b->addr, 16) == 0;
+        return memcmp(a->addr, b->addr, a->type == DNS_TYPE_A ? 4 : 16) == 0;
     case DNS_TYPE_CNAME:
     case DNS_TYPE_NS:
     case DNS_TYPE_PTR:
@@ -290,17 +284,13 @@ bool dns_wire_record_equal(const dns_record_t *a, const dns_record_t *b) {
 }
 
 uint32_t dns_wire_write_record_rdata(const dns_record_t *record, uint8_t *out, uint32_t cap) {
-    if (!record |!out) return 0;
+    if (!record || !out) return 0;
 
-    if (record->type == DNS_TYPE_A) {
-        if (cap < 4) return 0;
-        memcpy(out, record->addr, 4);
-        return 4;
-    }
-    if (record->type == DNS_TYPE_AAAA) {
-        if (cap < 16) return 0;
-        memcpy(out, record->addr, 16);
-        return 16;
+    if (record->type == DNS_TYPE_A || record->type == DNS_TYPE_AAAA) {
+        uint32_t addr_len = record->type == DNS_TYPE_A ? 4 : 16;
+        if (cap < addr_len) return 0;
+        memcpy(out, record->addr, addr_len);
+        return addr_len;
     }
     if (record->type == DNS_TYPE_TXT) {
         uint32_t off = 0;

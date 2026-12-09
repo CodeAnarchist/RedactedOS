@@ -193,6 +193,7 @@ void prepare_process_restore(process_t *proc){
         if (proc->mm.ttbr0) {
             proc->pending_reset = true;
             proc->state = STOPPED;
+            network_cleanup_process(proc->id);
             switch_proc(HALT);
             panic("process_restore recovery returned", cpec);
         }
@@ -598,6 +599,7 @@ void stop_process(uint16_t pid, int32_t exit_code){
     bool current = proc == current_proc;
     proc->state = STOPPED;
     proc->exit_code = exit_code;
+    network_cleanup_process(pid);
 
     kprintf("[SCHEDULER] Stop process %i with code %i",proc->id,proc->exit_code);
     

@@ -9,6 +9,10 @@
 extern "C" {
 #endif
 
+#define SOCKET_UDP_SUPPORTED_OPTIONS (SOCK_OPT_RECV_TIMEOUT | SOCK_OPT_BUF_SIZE | SOCK_OPT_DEBUG | \
+    SOCK_OPT_DONTFRAG | SOCK_OPT_BROADCAST_ALLOWED | SOCK_OPT_TTL | SOCK_OPT_MULTICAST_HOPS | SOCK_OPT_MULTICAST_LOOP | \
+    SOCK_OPT_MCAST_JOIN | SOCK_OPT_NONBLOCK | SOCK_OPT_DONTROUTE | SOCK_OPT_BIND_NO_CARRIER | SOCK_OPT_REUSEADDR | SOCK_OPT_REUSEPORT | SOCK_OPT_MCAST_LEAVE)
+
 socket_impl_t udp_socket_create(ksocket_t* owner, const SocketOptions* extra);
 int32_t socket_bind_udp(socket_impl_t sh, const SockBindSpec* spec, uint16_t port);
 int32_t socket_connect_udp(socket_impl_t sh, const net_l4_endpoint* dst);
@@ -16,7 +20,7 @@ int64_t socket_sendto_udp(socket_impl_t sh, const net_l4_endpoint* dst, const vo
 int64_t socket_recvfrom_udp(socket_impl_t sh, void* buf, uint64_t len, net_l4_endpoint* out_src);
 int32_t socket_close_udp(socket_impl_t sh);
 void socket_destroy_udp(socket_impl_t sh);
-void socket_udp_l2_deleted(socket_impl_t sh, uint8_t ifindex, uint32_t generation);
+void socket_udp_l2_changed(socket_impl_t sh, uint8_t ifindex, bool deleted);
 void socket_udp_l3_deleted(socket_impl_t sh, l3_id_t l3_id);
 int32_t socket_setopt_udp(socket_impl_t sh, SockOptFlags opt, const void* value, uint32_t len);
 int32_t socket_getopt_udp(socket_impl_t sh, int32_t opt, void* value, uint32_t* len);

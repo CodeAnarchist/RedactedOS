@@ -71,8 +71,8 @@ uint32_t icmp_probe_collect(const net_l4_endpoint* dst, uint16_t id, uint16_t se
 
     SocketOptions opt;
     memset(&opt, 0, sizeof(opt));
-    opt.special_kind = SOCKET_SPECIAL_RAW;
-    opt.flags = SOCK_OPT_SPECIAL | SOCK_OPT_FILTER | SOCK_OPT_NONBLOCK;
+    //opt.special_kind = SOCKET_SPECIAL_RAW;
+    opt.flags = SOCK_OPT_FILTER | SOCK_OPT_NONBLOCK;
     opt.raw_filter.count = 5;
     if (dst->ver == IP_VER4) {
         opt.raw_filter.rules[0].type = ICMP_ECHO_REPLY;
@@ -97,7 +97,7 @@ uint32_t icmp_probe_collect(const net_l4_endpoint* dst, uint16_t id, uint16_t se
     }
 
     protocol_t proto = dst->ver == IP_VER4 ? PROTO_ICMP : PROTO_ICMPV6;
-    socket_handle_t sock = create_socket(proto, &opt);
+    socket_handle_t sock = create_socket(SOCKET_KIND_RAW, proto, &opt);
     if (!sock) return 0;
 
     if (bind) {

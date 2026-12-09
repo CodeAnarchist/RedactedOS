@@ -5,14 +5,14 @@
 #include "exceptions/irq.h"
 
 #define NETPKT_F_VIEW 1u
-#define NETPKT_BUF_F_EXTERNAL 1u
-#define NETPKT_BUF_F_SMALL 2u
+#define NETPKT_F_HEADROOM_SHARED (1 << 3)
+#define NETPKT_PUBLIC_FLAGS (NETPKT_F_LOOPBACK | NETPKT_F_MULTICAST_LOOP)
 #define NETPKT_META_KEEP_EMPTY_PAGES 2u
-#define NETPKT_SMALL_CLASS_BYTES 2048u
-#define NETPKT_PAYLOAD_CLASS_COUNT 6
+#define NETPKT_SMALL_KEEP_EMPTY_PAGES 512
 #define NETPKT_PAYLOAD_CACHE_KEEP 8
 #define NETPKT_PAYLOAD_CACHE_MAX_BYTES (2 *1024 * 1024ull)
 #define NETPKT_MAX_STORAGE_BYTES 131072u
+#define NETPKT_PAYLOAD_CLASS_COUNT (NETPKT_MAX_STORAGE_BYTES / PAGE_SIZE) 
 #define NETPKT_HEADROOM_SLACK 32u
 
 typedef struct netpkt_buf netpkt_buf_t;
@@ -27,18 +27,19 @@ struct meta_slab_page {
     uint16_t capacity;
 };
 
+#define NETPKT_SMALL_CLASS_BYTES ((PAGE_SIZE - ALIGN_UP(sizeof(meta_slab_page_t), ALIGN_16B)) / 2)
+
 typedef struct meta_slab {
     meta_slab_page_t* partial;
-    meta_slab_page_t* empty;
-    uint32_t stride;
-    uint32_t empty_pages;
+    uint16_t stride;
+    uint16_t empty_pages;
+    uint16_t keep_empty_pages;
 } meta_slab_t;
 
 struct netpkt_buf {
     uintptr_t base;
     uint32_t alloc;
     uint32_t refs;
-    uint32_t flags;
     netpkt_free_fn free_fn;
     void* free_ctx;
 };
@@ -55,128 +56,13 @@ struct netpkt {
 
 static uint64_t g_netpkt_page_bytes;
 
-static meta_slab_t g_meta_slab_pkt;
-static meta_slab_t g_meta_slab_buf;
+static meta_slab_t g_meta_slab_pkt = {.stride=ALIGN_UP(sizeof(netpkt_t), ALIGN_16B), .keep_empty_pages=NETPKT_META_KEEP_EMPTY_PAGES};
+static meta_slab_t g_meta_slab_buf = {.stride=ALIGN_UP(sizeof(netpkt_buf_t), ALIGN_16B), .keep_empty_pages=NETPKT_META_KEEP_EMPTY_PAGES};
 static uint64_t g_payload_cache_bytes;
 
-static void* g_netpkt_small_free;
+static meta_slab_t g_small_slab = {.stride=NETPKT_SMALL_CLASS_BYTES, .keep_empty_pages=NETPKT_SMALL_KEEP_EMPTY_PAGES};
 static void* g_payload_cache[NETPKT_PAYLOAD_CLASS_COUNT];
 static uint32_t g_payload_cache_count[NETPKT_PAYLOAD_CLASS_COUNT];
-static const uint32_t g_payload_cache_size[NETPKT_PAYLOAD_CLASS_COUNT] = {PAGE_SIZE, PAGE_SIZE*2, PAGE_SIZE*4, PAGE_SIZE*8, PAGE_SIZE*16, NETPKT_MAX_STORAGE_BYTES};
-
-static void* netpkt_payload_alloc(uint32_t cap, uint32_t* flags) {
-    if (!flags) return 0;
-    *flags = 0;
-    if (!cap) return 0;
-    
-    if (cap == NETPKT_SMALL_CLASS_BYTES) {
-        irq_flags_t irq = irq_save_disable();
-        if (g_netpkt_small_free) {
-            void* mem = g_netpkt_small_free;
-            g_netpkt_small_free = *(void**)mem;
-            irq_restore(irq);
-            *flags = NETPKT_BUF_F_SMALL;
-            return mem;
-        }
-        if ((uint64_t)PAGE_SIZE > (uint64_t)NETPKT_MAX_PAGE_BYTES || g_netpkt_page_bytes > (uint64_t)NETPKT_MAX_PAGE_BYTES - (uint64_t)PAGE_SIZE) {
-            irq_restore(irq);
-            return 0;
-        }
-        g_netpkt_page_bytes += (uint64_t)PAGE_SIZE;
-        irq_restore(irq);
-
-        void* page = palloc(PAGE_SIZE, MEM_PRIV_KERNEL, MEM_RW | MEM_NORM, true);
-        if (!page) {
-            irq = irq_save_disable();
-            if (g_netpkt_page_bytes >= (uint64_t)PAGE_SIZE) g_netpkt_page_bytes -= (uint64_t)PAGE_SIZE;
-            else g_netpkt_page_bytes = 0;
-            irq_restore(irq);
-            return 0;
-        }
-        
-        void* second = (void*)((uintptr_t)page+NETPKT_SMALL_CLASS_BYTES);
-        irq = irq_save_disable();
-        *(void**)second = g_netpkt_small_free; 
-        g_netpkt_small_free = second;
-        irq_restore(irq);
-
-        *flags = NETPKT_BUF_F_SMALL;
-        return page;
-    }
-
-    uint32_t cls = NETPKT_PAYLOAD_CLASS_COUNT;
-    for (uint32_t i = 0; i < NETPKT_PAYLOAD_CLASS_COUNT; i++)if (g_payload_cache_size[i] == cap) {
-        cls = i;
-        break;
-    }
-    
-    irq_flags_t irq = irq_save_disable();
-    if (cls < NETPKT_PAYLOAD_CLASS_COUNT && g_payload_cache[cls]) {
-        void* mem = g_payload_cache[cls];
-        g_payload_cache[cls] = *(void**)mem;
-        if (g_payload_cache_count[cls]) g_payload_cache_count[cls]--;
-        if (g_payload_cache_bytes >= (uint64_t)cap) g_payload_cache_bytes -= (uint64_t)cap;
-        else g_payload_cache_bytes = 0;
-        irq_restore(irq);
-        return mem;
-    }
-    if ((uint64_t)cap > (uint64_t)NETPKT_MAX_PAGE_BYTES || g_netpkt_page_bytes > (uint64_t)NETPKT_MAX_PAGE_BYTES - (uint64_t)cap) {
-        irq_restore(irq);
-        return 0;
-    }
-    g_netpkt_page_bytes += (uint64_t)cap;
-    irq_restore(irq);
-
-    void* mem = palloc((uint64_t)cap, MEM_PRIV_KERNEL, MEM_RW | MEM_NORM, true);
-    if (!mem) {
-        irq = irq_save_disable();
-        if (g_netpkt_page_bytes >= (uint64_t)cap) g_netpkt_page_bytes -= (uint64_t)cap;
-        else g_netpkt_page_bytes = 0;
-        irq_restore(irq);
-        return 0;
-    }
-
-    return mem;
-}
-
-static void netpkt_payload_free(uintptr_t base, uint32_t cap, uint32_t flags) {
-    if (!base) return;
-    if (flags & NETPKT_BUF_F_SMALL) {
-        irq_flags_t irq = irq_save_disable();
-        *(void**)base = g_netpkt_small_free;
-        g_netpkt_small_free = (void*)base;
-        irq_restore(irq);
-        return;
-    }
-    
-    uint32_t cls = NETPKT_PAYLOAD_CLASS_COUNT;
-    for (uint32_t i = 0; i < NETPKT_PAYLOAD_CLASS_COUNT; i++)if (g_payload_cache_size[i] == cap) {
-        cls = i;
-        break;
-    }
-    if (cls < NETPKT_PAYLOAD_CLASS_COUNT) {
-        irq_flags_t irq = irq_save_disable();
-        if (g_payload_cache_count[cls] < NETPKT_PAYLOAD_CACHE_KEEP && g_payload_cache_bytes <= NETPKT_PAYLOAD_CACHE_MAX_BYTES - (uint64_t)cap) {
-            *(void**)base = g_payload_cache[cls];
-            g_payload_cache[cls] = (void*)base;
-            g_payload_cache_count[cls]++;
-            g_payload_cache_bytes += (uint64_t)cap;
-            irq_restore(irq);
-            return;
-        }
-        if (g_netpkt_page_bytes >= (uint64_t)cap) g_netpkt_page_bytes -= (uint64_t)cap;
-        else g_netpkt_page_bytes = 0;
-        irq_restore(irq);
-        pfree((void*)base, (uint64_t)cap);
-        return;
-    }
-
-    irq_flags_t irq = irq_save_disable();
-    if (g_netpkt_page_bytes >= (uint64_t)cap) g_netpkt_page_bytes -= (uint64_t)cap;
-    else g_netpkt_page_bytes = 0;
-    irq_restore(irq);
-    pfree((void*)base, (uint64_t)cap);
-}
 
 static inline __attribute__((always_inline)) void meta_slab_add(meta_slab_page_t** head, meta_slab_page_t* p) {
     p->prev = 0;
@@ -193,79 +79,39 @@ static inline __attribute__((always_inline)) void meta_slab_remove(meta_slab_pag
     p->prev = 0;
 }
 
-static void* meta_slab_alloc(meta_slab_t* s, uint32_t obj_size_aligned, irq_flags_t* irq) {
-    if (!s) return 0;
-    if (!obj_size_aligned) return 0;
-    if ((obj_size_aligned & 15u) != 0u) return 0;
-
-    if (!s->stride) s->stride = obj_size_aligned;
-    else if (s->stride != obj_size_aligned) return 0;
-
+static inline __attribute__((always_inline)) void* meta_slab_alloc(meta_slab_t* s, irq_flags_t* irq) {
     if (!s->partial) {
-        if (s->empty) {
-            meta_slab_page_t* p =s->empty;
-            meta_slab_remove(&s->empty, p);
-            if (s->empty_pages) s->empty_pages--;
-            meta_slab_add(&s->partial, p);
-        } else {
-            if ((uint64_t)PAGE_SIZE > (uint64_t)NETPKT_MAX_PAGE_BYTES) return 0;
-            if (g_netpkt_page_bytes > (uint64_t)NETPKT_MAX_PAGE_BYTES - (uint64_t)PAGE_SIZE) return 0;
-
-            g_netpkt_page_bytes += (uint64_t)PAGE_SIZE;
-            irq_restore(*irq);//TODO lock
-            meta_slab_page_t* p = (meta_slab_page_t*)palloc(PAGE_SIZE, MEM_PRIV_KERNEL, MEM_RW | MEM_NORM, true);
-            if (!p) {
-                *irq = irq_save_disable();
-                g_netpkt_page_bytes -= (uint64_t)PAGE_SIZE;
-                return 0;
-            }
-
-            p->next = 0;
-            p->prev = 0;
-            p->free_list = 0;
-            p->in_use = 0;
-            p->capacity = 0;
-
-            uint8_t* start = (uint8_t*)p + (uint64_t)sizeof(*p);
-            start = (uint8_t*)(((uintptr_t)start + 15u) &~(uintptr_t)15u);
-
-            uint64_t avail = (uint64_t)PAGE_SIZE - (uint64_t)(start - (uint8_t*)p);
-            if (avail < (uint64_t)s->stride) {
-                pfree(p, (uint64_t)PAGE_SIZE);
-                *irq = irq_save_disable();
-                g_netpkt_page_bytes -= (uint64_t)PAGE_SIZE;
-                return 0;
-            }
-
-            uint32_t cap = (uint32_t)(avail / (uint64_t)s->stride);
-            if (!cap) {
-                pfree(p, (uint64_t)PAGE_SIZE);
-                *irq = irq_save_disable();
-                g_netpkt_page_bytes -= (uint64_t)PAGE_SIZE;
-                return 0;
-            }
-
-            p->capacity = (uint16_t)cap;
-
-            for (uint32_t i = 0; i < cap; i++) {
-                uint8_t* slot = start + (uint64_t)i * (uint64_t)s->stride;
-                void* obj = slot;
-
-                *(void**)obj = p->free_list;
-                p->free_list = obj;
-            }
-
+        if (g_netpkt_page_bytes > NETPKT_MAX_PAGE_BYTES - PAGE_SIZE) return 0;
+        g_netpkt_page_bytes += PAGE_SIZE;
+        irq_restore(*irq);//TODO lock
+        meta_slab_page_t* p = (meta_slab_page_t*)palloc(PAGE_SIZE, MEM_PRIV_KERNEL, MEM_RW | MEM_NORM, true);
+        if (!p) {
             *irq = irq_save_disable();
-            meta_slab_add(&s->partial, p);
+            g_netpkt_page_bytes -= PAGE_SIZE;
+            return 0;
         }
+
+        p->free_list = 0;
+        p->in_use = 0;
+        uint32_t offset = ALIGN_UP(sizeof(*p), ALIGN_16B);
+        uint8_t* start = (uint8_t *)p + offset;
+        uint32_t cap = (PAGE_SIZE - offset) / s->stride;
+        p->capacity = (uint16_t)cap;
+        for (uint32_t i = 0; i < cap; i++) {
+            void* obj = start + i * s->stride;
+            *(void**)obj = p->free_list;
+            p->free_list = obj;
+        }
+
+        *irq = irq_save_disable();
+        meta_slab_add(&s->partial, p);
+        s->empty_pages++;
     }
 
     meta_slab_page_t* page = s->partial;
-    if (!page) return 0;
-    if (!page->free_list) return 0;
-
     void* obj = page->free_list;
     page->free_list = *(void**)obj;
+    if (!page->in_use) s->empty_pages--;
     page->in_use++;
 
     if (page->in_use == page->capacity) {
@@ -275,37 +121,67 @@ static void* meta_slab_alloc(meta_slab_t* s, uint32_t obj_size_aligned, irq_flag
     return obj;
 }
 
-static void meta_slab_free(meta_slab_t* s, void* obj, irq_flags_t* irq) {
-    if (!s) return;
-    if (!obj) return;
-
-    meta_slab_page_t* page = (meta_slab_page_t*)((uintptr_t)obj & ~((uintptr_t)PAGE_SIZE - 1));
-    if (!page) return;
-
+static inline __attribute__((always_inline))  void meta_slab_free(meta_slab_t* s, void* obj, irq_flags_t* irq) {
+    meta_slab_page_t* page = (meta_slab_page_t*)ALIGN_DOWN((uintptr_t)obj, PAGE_SIZE);
     *(void**)obj = page->free_list;
     page->free_list = obj;
 
-    bool was_full = page->in_use == page->capacity;
-    if (page->in_use) page->in_use--;
-
-    if (was_full) meta_slab_add(&s->partial, page);
+    if (page->in_use == page->capacity) meta_slab_add(&s->partial, page);
+    page->in_use--;
 
     if (!page->in_use) {
-        meta_slab_remove(&s->partial, page);
-        meta_slab_add(&s->empty, page);
-        s->empty_pages++;
-
-        while (s->empty_pages > NETPKT_META_KEEP_EMPTY_PAGES){
-            meta_slab_page_t* e = s->empty;
-            if (!e) break;
-            meta_slab_remove(&s->empty, e);
-            s->empty_pages--;
+        if (s->empty_pages < s->keep_empty_pages) s->empty_pages++;
+        else {
+            meta_slab_remove(&s->partial, page);
             g_netpkt_page_bytes -= (uint64_t)PAGE_SIZE;
             irq_restore(*irq); //TODO lock
-            pfree(e, (uint64_t)PAGE_SIZE);
+            pfree(page, (uint64_t)PAGE_SIZE);
             *irq = irq_save_disable();
         }
     }
+}
+
+static inline __attribute__((always_inline)) void* netpkt_payload_alloc(uint32_t cap, irq_flags_t* irq) {
+    if (cap == NETPKT_SMALL_CLASS_BYTES) return meta_slab_alloc(&g_small_slab, irq);
+
+    uint32_t cls = cap/PAGE_SIZE - 1;
+    if (cls < NETPKT_PAYLOAD_CLASS_COUNT && g_payload_cache[cls]) { 
+        void* mem = g_payload_cache[cls];
+        g_payload_cache[cls] = *(void**)mem;    
+        g_payload_cache_count[cls]--;
+        g_payload_cache_bytes -= cap;
+        return mem;
+    }
+    if (g_netpkt_page_bytes > NETPKT_MAX_PAGE_BYTES - cap) return 0; 
+    g_netpkt_page_bytes += cap;
+    irq_restore(*irq);
+    void* mem = palloc(cap, MEM_PRIV_KERNEL, MEM_RW|MEM_NORM, true);
+    *irq = irq_save_disable();
+    if (!mem) g_netpkt_page_bytes -= cap;
+    return mem;
+}
+
+static inline __attribute__((always_inline)) void netpkt_payload_free(uintptr_t base, uint32_t cap, irq_flags_t* irq) {
+    if (cap == NETPKT_SMALL_CLASS_BYTES) {
+        meta_slab_free(&g_small_slab, (void*)base, irq);
+        return;
+    }
+
+    uint32_t cls = cap/PAGE_SIZE - 1;
+    if (cls < NETPKT_PAYLOAD_CLASS_COUNT && g_payload_cache_count[cls] < NETPKT_PAYLOAD_CACHE_KEEP && g_payload_cache_bytes <= NETPKT_PAYLOAD_CACHE_MAX_BYTES - cap) {
+        *(void**)base = g_payload_cache[cls];
+        g_payload_cache[cls] = (void*)base;
+        g_payload_cache_count[cls]++;
+        g_payload_cache_bytes += cap;
+        return;
+    }
+
+    g_netpkt_page_bytes -= cap;
+    irq_restore(*irq);
+    pfree((void*)base, cap);
+
+
+    *irq = irq_save_disable();
 }
 
 static bool netpkt_realloc_to(netpkt_t* p, uint32_t new_head, uint32_t new_alloc) {
@@ -314,33 +190,23 @@ static bool netpkt_realloc_to(netpkt_t* p, uint32_t new_head, uint32_t new_alloc
     if (p->flags & NETPKT_F_VIEW) return false;
 
     if (p->len > NETPKT_MAX_ALLOC) return false;
-    if ((uint64_t)new_head + (uint64_t)p->len > (uint64_t)new_alloc) return false;
-    if (new_alloc > NETPKT_MAX_STORAGE_BYTES) return false;
+    if (new_alloc > NETPKT_MAX_STORAGE_BYTES || new_head > new_alloc || p->len > new_alloc - new_head) return false;
 
-    uint64_t cap64 = new_alloc ? new_alloc : 1;
+    uint32_t cap = new_alloc <= NETPKT_SMALL_CLASS_BYTES ? NETPKT_SMALL_CLASS_BYTES : ALIGN_UP(new_alloc, PAGE_SIZE);
 
-    uint32_t cap = NETPKT_SMALL_CLASS_BYTES;
-    if (cap64 > NETPKT_SMALL_CLASS_BYTES) {
-        cap64 = count_pages(cap64, PAGE_SIZE)*(uint64_t)PAGE_SIZE;
-        if (!cap64) cap64 = PAGE_SIZE;
-        if (cap64 > NETPKT_MAX_STORAGE_BYTES)return false;
-
-        cap = (uint32_t)cap64;
-    }
-    if ((uint64_t)new_head+(uint64_t)p->len > (uint64_t)cap) return false;
-
-    uint32_t flags = 0;
-    void* mem = netpkt_payload_alloc(cap, &flags);
-    if (!mem) return false;
-
-    uint32_t bsz = (uint32_t)(((uint64_t)sizeof(netpkt_buf_t) + 15ull) & ~15ull);
     irq_flags_t irq = irq_save_disable();
-    netpkt_buf_t* nb = (netpkt_buf_t*)meta_slab_alloc(&g_meta_slab_buf, bsz, &irq);
-    irq_restore(irq);
-    if (!nb) {
-        netpkt_payload_free((uintptr_t)mem, cap, flags);
+    void* mem = netpkt_payload_alloc(cap, &irq);
+    if (!mem) {
+        irq_restore(irq);
         return false;
     }
+    netpkt_buf_t* nb = (netpkt_buf_t*)meta_slab_alloc(&g_meta_slab_buf, &irq);
+    if (!nb) {
+        netpkt_payload_free((uintptr_t)mem, cap, &irq);
+        irq_restore(irq);
+        return false;
+    }
+    irq_restore(irq);
 
     uintptr_t old_data = netpkt_data(p);
     if (p->len && old_data) memcpy((void*)((uintptr_t)mem + (uintptr_t)new_head), (const void*)old_data, p->len);
@@ -348,13 +214,11 @@ static bool netpkt_realloc_to(netpkt_t* p, uint32_t new_head, uint32_t new_alloc
     nb->base = (uintptr_t)mem;
     nb->alloc = cap;
     nb->refs = 1;
-    nb->flags = flags;
     nb->free_fn = 0;
     nb->free_ctx = 0;
 
     uintptr_t free_base = 0;
     uint32_t free_alloc = 0;
-    uint32_t free_flags = 0;
     netpkt_free_fn free_fn = 0;
     void* free_ctx = 0;
 
@@ -364,26 +228,22 @@ static bool netpkt_realloc_to(netpkt_t* p, uint32_t new_head, uint32_t new_alloc
     p->off = 0;
     p->cap = cap;
     p->head = new_head;
+    p->flags &= ~NETPKT_F_HEADROOM_SHARED;
 
     if (ob) {
         if (ob->refs > 1) ob->refs--;
         else {
             free_base = ob->base;
             free_alloc = ob->alloc;
-            free_flags = ob->flags;
             free_fn = ob->free_fn;
             free_ctx = ob->free_ctx;
             meta_slab_free(&g_meta_slab_buf, ob, &irq);
         }
     }
 
+    if (free_base && !free_fn) netpkt_payload_free(free_base, free_alloc, &irq);
     irq_restore(irq);
-    if (free_base) {
-        if (free_flags & NETPKT_BUF_F_EXTERNAL) {
-            if (free_fn) free_fn(free_ctx, free_base);
-            else release((void*)free_base);
-        } else netpkt_payload_free(free_base, free_alloc, free_flags);
-    }
+    if (free_base && free_fn) free_fn(free_ctx, free_base);
     return true;
 }
 
@@ -391,38 +251,30 @@ netpkt_t* netpkt_alloc(uint32_t data_capacity, uint32_t headroom, uint32_t tailr
     if (data_capacity > NETPKT_MAX_ALLOC) return 0;
     uint64_t alloc = (uint64_t)headroom + (uint64_t)data_capacity + (uint64_t)tailroom;
     if (alloc > (uint64_t)NETPKT_MAX_STORAGE_BYTES) return 0;
-    uint64_t cap_bytes = alloc ? alloc : 1;
-    uint32_t cap = NETPKT_SMALL_CLASS_BYTES;
-    if (cap_bytes > NETPKT_SMALL_CLASS_BYTES) {
-        cap_bytes = count_pages(cap_bytes, PAGE_SIZE) * (uint64_t)PAGE_SIZE;
-        if (!cap_bytes) cap_bytes = PAGE_SIZE;
-        if (cap_bytes > NETPKT_MAX_STORAGE_BYTES) return 0;
-        cap = (uint32_t)cap_bytes;
-    }
-
-    uint32_t flags = 0;
-    void* mem = netpkt_payload_alloc(cap, &flags);
-    if (!mem) return 0;
+    uint32_t cap = alloc <= NETPKT_SMALL_CLASS_BYTES ? NETPKT_SMALL_CLASS_BYTES : ALIGN_UP(alloc, PAGE_SIZE);
 
     irq_flags_t irq = irq_save_disable();
-    netpkt_buf_t* b = (netpkt_buf_t*)meta_slab_alloc(&g_meta_slab_buf, (uint32_t)(((uint64_t)sizeof(netpkt_buf_t) + 15ull) & ~15ull), &irq);
-    netpkt_t* p = b ? (netpkt_t*)meta_slab_alloc(&g_meta_slab_pkt, (uint32_t)(((uint64_t)sizeof(netpkt_t) + 15ull) & ~15ull), &irq) : 0;
+    void* mem = netpkt_payload_alloc(cap, &irq);
+    if (!mem) {
+        irq_restore(irq);
+        return 0;
+    }
+    netpkt_buf_t* b = (netpkt_buf_t*)meta_slab_alloc(&g_meta_slab_buf, &irq);
+    netpkt_t* p = b ? (netpkt_t*)meta_slab_alloc(&g_meta_slab_pkt, &irq) : 0;
     if (!b || !p) {
         if (b) meta_slab_free(&g_meta_slab_buf, b, &irq);
+        netpkt_payload_free((uintptr_t)mem, cap, &irq);
         irq_restore(irq);
-        netpkt_payload_free((uintptr_t)mem, cap, flags);
         return 0;
     }
 
     b->base = (uintptr_t)mem;
     b->alloc = cap;
     b->refs = 1;
-    b->flags = flags;
     b->free_fn = 0;
     b->free_ctx = 0;
 
-    uint32_t used = headroom + data_capacity + tailroom;
-    uint32_t slack = cap > used ? cap - used : 0;
+    uint32_t slack = cap - alloc;
     if (slack > NETPKT_HEADROOM_SLACK) slack = NETPKT_HEADROOM_SLACK;
 
     p->buf = b;
@@ -436,11 +288,16 @@ netpkt_t* netpkt_alloc(uint32_t data_capacity, uint32_t headroom, uint32_t tailr
     return p;
 }
 
+static void netpkt_release_external(void* ctx, uintptr_t base) {
+    (void)ctx;
+    release((void*)base);
+}
+
 netpkt_t* netpkt_wrap(uintptr_t base, uint32_t alloc_size, uint32_t data_off, uint32_t data_len, netpkt_free_fn free_fn, void* ctx) {
-    if (!base || !alloc_size || alloc_size > NETPKT_MAX_STORAGE_BYTES || data_len > NETPKT_MAX_ALLOC || data_off > alloc_size || data_len > alloc_size - data_off) return 0;
+    if (!base || !alloc_size || base + alloc_size < base || alloc_size > NETPKT_MAX_STORAGE_BYTES || data_len > NETPKT_MAX_ALLOC || data_off > alloc_size || data_len > alloc_size - data_off) return 0;
     irq_flags_t irq = irq_save_disable();
-    netpkt_buf_t* b = (netpkt_buf_t*)meta_slab_alloc(&g_meta_slab_buf, (uint32_t)(((uint64_t)sizeof(netpkt_buf_t) + 15ull) & ~15ull), &irq);
-    netpkt_t* p = b ? (netpkt_t*)meta_slab_alloc(&g_meta_slab_pkt, (uint32_t)(((uint64_t)sizeof(netpkt_t) + 15ull) & ~15ull), &irq) : 0;
+    netpkt_buf_t* b = (netpkt_buf_t*)meta_slab_alloc(&g_meta_slab_buf, &irq);
+    netpkt_t* p = b ? (netpkt_t*)meta_slab_alloc(&g_meta_slab_pkt, &irq) : 0;
     if (!b || !p) {
         if (b) meta_slab_free(&g_meta_slab_buf, b, &irq);
         irq_restore(irq);
@@ -450,8 +307,7 @@ netpkt_t* netpkt_wrap(uintptr_t base, uint32_t alloc_size, uint32_t data_off, ui
     b->base = base;
     b->alloc = alloc_size;
     b->refs = 1;
-    b->flags = NETPKT_BUF_F_EXTERNAL;
-    b->free_fn = free_fn;
+    b->free_fn = free_fn ? free_fn : netpkt_release_external;
     b->free_ctx = ctx;
 
     p->buf = b;
@@ -473,18 +329,19 @@ netpkt_t* netpkt_view(netpkt_t* parent, uint32_t off, uint32_t len) {
         return 0;
     }
 
-    uint64_t abs = (uint64_t)parent->off + (uint64_t)parent->head + (uint64_t)off;
-    if (abs + (uint64_t)len > (uint64_t)parent->buf->alloc) {
+    uint32_t abs = parent->off + parent->head + off;
+    if (abs > parent->buf->alloc || len > parent->buf->alloc -abs) {
         irq_restore(irq);
         return 0;
     }
 
-    netpkt_t* v = (netpkt_t*)meta_slab_alloc(&g_meta_slab_pkt, (uint32_t)(((uint64_t)sizeof(netpkt_t) + 15ull) & ~15ull), &irq);
+    netpkt_t* v = (netpkt_t*)meta_slab_alloc(&g_meta_slab_pkt, &irq);
     if (!v) {
         irq_restore(irq);
         return 0;
     }
 
+    if ((parent->flags & NETPKT_F_HEADROOM_SHARED) && parent->buf->refs == 1) parent->flags &= ~NETPKT_F_HEADROOM_SHARED;
     parent->buf->refs++;
 
     v->buf = parent->buf;
@@ -493,7 +350,7 @@ netpkt_t* netpkt_view(netpkt_t* parent, uint32_t off, uint32_t len) {
     v->head = 0;
     v->len = len;
     v->refs = 1;
-    v->flags = NETPKT_F_VIEW;
+    v->flags = (parent->flags & NETPKT_F_LOOPBACK) | NETPKT_F_VIEW;
     irq_restore(irq);
     return v;
 }
@@ -510,7 +367,6 @@ void netpkt_unref(netpkt_t* p) {
 
     uintptr_t free_base = 0;
     uint32_t free_alloc = 0;
-    uint32_t free_flags = 0;
     netpkt_free_fn free_fn = 0;
     void* free_ctx = 0;
 
@@ -527,7 +383,6 @@ void netpkt_unref(netpkt_t* p) {
         else {
             free_base = b->base;
             free_alloc = b->alloc;
-            free_flags = b->flags;
             free_fn = b->free_fn;
             free_ctx = b->free_ctx;
             meta_slab_free(&g_meta_slab_buf, b, &irq);
@@ -535,14 +390,10 @@ void netpkt_unref(netpkt_t* p) {
     }
 
     meta_slab_free(&g_meta_slab_pkt, p, &irq);
+    if (free_base && !free_fn) netpkt_payload_free(free_base, free_alloc, &irq);
     irq_restore(irq);
 
-    if (free_base) {
-        if (free_flags & NETPKT_BUF_F_EXTERNAL) {
-            if (free_fn) free_fn(free_ctx, free_base);
-            else release((void*)free_base);
-        } else netpkt_payload_free(free_base, free_alloc, free_flags);
-    }
+    if (free_base && free_fn) free_fn(free_ctx, free_base);
 }
 
 uintptr_t netpkt_data(const netpkt_t* p) {
@@ -555,18 +406,26 @@ uint32_t netpkt_len(const netpkt_t* p) {
     return p ? p->len : 0;
 }
 
+uint32_t netpkt_flags(const netpkt_t* p) {
+    return p ? p->flags & NETPKT_PUBLIC_FLAGS : 0;
+}
+
+void netpkt_set_flags(netpkt_t* p, uint32_t flags) {
+    if (p) p->flags = (p->flags & ~NETPKT_PUBLIC_FLAGS) | (flags & NETPKT_PUBLIC_FLAGS);
+}
+
 bool netpkt_copyout(const netpkt_t* p, uint32_t off, void* dst, uint32_t len) {
     if (!p || !dst) return false;
     if (off > p->len) return false;
     if (len > p->len - off) return false;
     if (!len) return true;
 
-    uintptr_t src = netpkt_data(p);
+    if (!p->buf) return false;
+    uintptr_t src = p->buf->base + p->off + p->head;
     if (!src) return false;
-    src += (uintptr_t)off;
 
     uint8_t* d = (uint8_t*)dst;
-    const uint8_t* s = (const uint8_t*)src;
+    const uint8_t* s = (const uint8_t*)(src + off);
     switch (len) {
         case 1:
             d[0] = s[0];
@@ -581,8 +440,18 @@ bool netpkt_copyout(const netpkt_t* p, uint32_t off, void* dst, uint32_t len) {
             d[2] = s[2];
             d[3] = s[3];
             break;
+        case 8:
+            d[0] = s[0];
+            d[1] = s[1];
+            d[2] = s[2];
+            d[3] = s[3];
+            d[4] = s[4];
+            d[5] = s[5];
+            d[6] = s[6];
+            d[7] = s[7];
+            break;
         default:
-            memcpy(dst, (const void*)src, len);
+            memcpy(dst, s, len);
             break;
     }
     return true;
@@ -611,9 +480,10 @@ bool netpkt_ensure_headroom(netpkt_t* p, uint32_t need) {
         return true;
     }
 
-    uint32_t add = need > p->head ? need - p->head : 0;
+    if (need < p->head) need = p->head;
+    uint32_t add = need - p->head;
     uint32_t tail = p->head <= p->cap && p->len <= p->cap - p->head ? p->cap - p->head - p->len : 0;
-    if (add && p->buf->refs == 1 && !(p->buf->flags & NETPKT_BUF_F_EXTERNAL) && tail >= add) {
+    if (add && p->buf->refs == 1 && !p->buf->free_fn && tail >= add) {
         uintptr_t old_data = p->buf->base + (uintptr_t)p->off + (uintptr_t)p->head;
         if (p->len) memmove((void*)(old_data + (uintptr_t)add), (const void*)old_data, p->len);
         p->head += add;
@@ -621,13 +491,10 @@ bool netpkt_ensure_headroom(netpkt_t* p, uint32_t need) {
         return true;
     }
 
-    uint64_t alloc = (uint64_t)need + (uint64_t)p->len + (uint64_t)tail;
-    uint64_t min = (uint64_t)p->cap + (uint64_t)add;
+    uint32_t alloc = p->cap + add;
     irq_restore(irq);
 
-    if (alloc < min) alloc = min;
-    if (alloc > (uint64_t)NETPKT_MAX_STORAGE_BYTES) return false;
-    return netpkt_realloc_to(p, need, (uint32_t)alloc);
+    return netpkt_realloc_to(p, need, alloc);
 }
 
 bool netpkt_ensure_tailroom(netpkt_t* p, uint32_t need) {
@@ -645,50 +512,47 @@ bool netpkt_ensure_tailroom(netpkt_t* p, uint32_t need) {
     }
 
     uint32_t new_head = p->head;
-    uint64_t alloc = (uint64_t)p->head + (uint64_t)p->len + (uint64_t)need;
-    uint64_t min = (uint64_t)p->cap + (uint64_t)(need > tail ? need - tail : 0);
+    uint32_t alloc = p->cap + (need > tail ? need - tail : 0);
     irq_restore(irq);
-    if (alloc < min) alloc = min;
-    if (alloc > (uint64_t)NETPKT_MAX_STORAGE_BYTES) return false;
-    return netpkt_realloc_to(p, new_head, (uint32_t)alloc);
+    return netpkt_realloc_to(p, new_head, alloc);
 }
 
-void* netpkt_push(netpkt_t* p, uint32_t bytes) {
+static inline __attribute__((always_inline)) void* netpkt_add_front(netpkt_t* p, uint32_t bytes, bool header) {
     if (!p) return 0;
-
-    if ((p->flags & NETPKT_F_VIEW) && bytes) return 0;
     if (!bytes) return (void*)netpkt_data(p);
-    if (p->len > NETPKT_MAX_ALLOC - bytes) return 0;
+    if ((p->flags & NETPKT_F_VIEW) || bytes > NETPKT_MAX_ALLOC - p->len) return 0;
 
     irq_flags_t irq = irq_save_disable();
-    if (p->buf && p->buf->refs == 1 && bytes <= p->head) {
-        p->head -= bytes;
-        p->len += bytes;
-        void* out = (void*)(p->buf->base + (uintptr_t)p->off + (uintptr_t)p->head);
+    if (!p->buf || bytes > p->head || (p->buf->refs != 1 && (!header || p->refs != 1 || (p->flags & NETPKT_F_HEADROOM_SHARED) || p->buf->free_fn))) {
         irq_restore(irq);
-        return out;
-    }
-    irq_restore(irq);
+        if (!netpkt_ensure_headroom(p, bytes)) return 0;
 
-    if (!netpkt_ensure_headroom(p, bytes)) return 0;
-
-    irq = irq_save_disable();
-    if (!p->buf || bytes > p->head || p->len > NETPKT_MAX_ALLOC - bytes) {
-        irq_restore(irq);
-        return 0;
+        irq = irq_save_disable();
+        if (!p->buf || bytes > p->head || bytes > NETPKT_MAX_ALLOC - p->len) {
+            irq_restore(irq);
+            return 0;
+        }
     }
     p->head -= bytes;
     p->len += bytes;
-    void* out = (void*)(p->buf->base + (uintptr_t)p->off + (uintptr_t)p->head);
+    void* out = (void*)(p->buf->base + p->off + p->head);
     irq_restore(irq);
     return out;
+}
+
+void* netpkt_push(netpkt_t* p, uint32_t bytes) {
+    return netpkt_add_front(p, bytes, false);
+}
+
+void* netpkt_push_header(netpkt_t* p, uint32_t bytes) {
+    return netpkt_add_front(p, bytes, true);
 }
 
 void* netpkt_put(netpkt_t* p, uint32_t bytes) {
     if (!p) return 0;
     if ((p->flags & NETPKT_F_VIEW) && bytes) return 0;
     if (!bytes) return (void*)(netpkt_data(p) + (uintptr_t)p->len);
-    if (p->len > NETPKT_MAX_ALLOC - bytes) return 0;
+    if (bytes > NETPKT_MAX_ALLOC - p->len) return 0;
 
     irq_flags_t irq = irq_save_disable();
     if (p->buf && p->buf->refs == 1 && p->head <= p->cap && p->len <= p->cap - p->head) {
@@ -705,7 +569,7 @@ void* netpkt_put(netpkt_t* p, uint32_t bytes) {
     if (!netpkt_ensure_tailroom(p, bytes)) return 0;
 
     irq = irq_save_disable();
-    if (!p->buf || bytes > netpkt_tailroom(p) || p->len > NETPKT_MAX_ALLOC - bytes) {
+    if (!p->buf || bytes > netpkt_tailroom(p) || bytes > NETPKT_MAX_ALLOC - p->len) {
         irq_restore(irq);
         return 0;
     }
@@ -722,6 +586,7 @@ bool netpkt_pull(netpkt_t* p, uint32_t bytes) {
         irq_restore(irq);
         return false;
     }
+    if (bytes && !(p->flags & NETPKT_F_VIEW) && p->buf->refs > 1) p->flags |= NETPKT_F_HEADROOM_SHARED;
     p->head += bytes;
     p->len -= bytes;
     irq_restore(irq);

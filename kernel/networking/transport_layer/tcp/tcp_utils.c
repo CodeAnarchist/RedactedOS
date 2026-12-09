@@ -30,13 +30,13 @@ uint32_t tcp_calc_mss_for_l3(l3_id_t l3_id, ip_version_t ver, const void *remote
     uint32_t mtu = 0;
     uint32_t epoch = 0;
     if (ver == IP_VER4) {
-        l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(l3_id);
+        l3_ipv4_interface_t* v4 = l3_v4(l3_id);
         if (v4) {
             mtu = l3_ipv4_effective_mtu(v4);
             epoch = v4->epoch;
         }
     } else if (ver == IP_VER6) {
-        l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(l3_id);
+        l3_ipv6_interface_t* v6 = l3_v6(l3_id);
         if (v6) {
             mtu = l3_ipv6_effective_mtu(v6);
             epoch = v6->epoch;

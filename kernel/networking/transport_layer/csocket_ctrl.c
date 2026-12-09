@@ -11,8 +11,8 @@ typedef struct ctrl_socket {
 
 socket_impl_t socket_ctrl_create(ksocket_t* owner, const SocketOptions* extra) {
     if (!owner) return NULL;
-    if (socket_core_special_kind(owner) != SOCKET_SPECIAL_CTRL) return NULL;
-    if (extra && (extra->flags & ~SOCK_OPT_SPECIAL)) return NULL;
+    if (socket_core_kind(owner) != SOCKET_KIND_CTRL) return NULL;
+    if (extra && extra->flags) return NULL;
 
     ctrl_socket_t* s = (ctrl_socket_t*)zalloc(sizeof(ctrl_socket_t));
     if (!s) return NULL;
@@ -46,8 +46,6 @@ int32_t socket_getopt_ctrl(socket_impl_t sh, int32_t opt, void* value, uint32_t*
         return socket_common_get_value(&spec, sizeof(spec), value, len);
     }
 
-    if ((uint32_t)opt == SOCK_GET_LAST_RX_SPEC) return SOCK_ERR_UNSUP;
-
     uint32_t v = 0;
     switch ((uint32_t)opt) {
         case SOCK_GET_BOUND:
@@ -55,40 +53,8 @@ int32_t socket_getopt_ctrl(socket_impl_t sh, int32_t opt, void* value, uint32_t*
         case SOCK_GET_RECV_QUEUED:
             if (s->rx_buf && s->rx_off < s->rx_len) v = s->rx_len - s->rx_off;
             break;
-        case SOCK_GET_CONNECTED:
-        case SOCK_GET_LISTENING:
-        case SOCK_GET_LOCAL_PORT:
-        case SOCK_GET_SEND_QUEUED:
-        case SOCK_GET_OPT_RECV_TIMEOUT:
-        case SOCK_GET_OPT_SEND_TIMEOUT:
-        case SOCK_GET_OPT_BUF_SIZE:
-        case SOCK_GET_OPT_DEBUG:
-        case SOCK_GET_OPT_DONTFRAG:
-        case SOCK_GET_OPT_TTL:
-        case SOCK_GET_OPT_KEEPALIVE:
-        case SOCK_GET_OPT_TCP_NO_DELAY:
-        case SOCK_GET_OPT_SEND_BUF_SIZE:
-        case SOCK_GET_OPT_BROADCAST_ALLOWED:
-        case SOCK_GET_OPT_FILTER:
-        case SOCK_GET_MCAST_GROUPS:
-        case SOCK_GET_TCP_CWND:
-        case SOCK_GET_TCP_SSTHRESH:
-        case SOCK_GET_TCP_RTO_MS:
-        case SOCK_GET_IP_PATH_MTU:
-        case SOCK_GET_OPT_TCP_KEEPIDLE:
-        case SOCK_GET_OPT_TCP_KEEPINTVL:
-        case SOCK_GET_OPT_TCP_KEEPCNT:
-        case SOCK_GET_OPT_TCP_USER_TIMEOUT:
-        case SOCK_GET_OPT_TCP_QUICKACK:
-        case SOCK_GET_OPT_TCP_CORK:
-        case SOCK_GET_TCP_STATE:
-        case SOCK_GET_TCP_MSS:
-        case SOCK_GET_TCP_RTT_MS:
-        case SOCK_GET_TCP_RETRANSMITS:
-        case SOCK_GET_TCP_URGENT_REMAINING:
-            return SOCK_ERR_UNSUP;
         default:
-            return SOCK_ERR_INVAL;
+            return SOCK_ERR_UNSUP;
     }
 
     return socket_common_get_value(&v, sizeof(v), value, len);

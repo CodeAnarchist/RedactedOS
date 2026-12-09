@@ -46,6 +46,7 @@ void ndp_input(uint8_t ifindex, const uint8_t src_ip[16], const uint8_t dst_ip[1
 
 void ndp_table_put_for_l2(uint8_t ifindex, const uint8_t ip[16], const uint8_t mac[6], uint32_t ttl_ms, bool router, bool is_static);
 bool ndp_table_get_for_l2(uint8_t ifindex, const uint8_t ip[16], uint8_t mac_out[6]);
+bool ndp_table_contains_for_l2(uint8_t ifindex, const uint8_t ip[16]);
 bool ndp_table_delete_for_l2(uint8_t ifindex, const uint8_t ip[16]);
 uint32_t ndp_table_dump_for_l2(uint8_t ifindex, ndp_entry_t* out, uint32_t out_cap);
 uint32_t ndp_default_router_lifetime_for_l2(uint8_t ifindex, const uint8_t ip[16]);

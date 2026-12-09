@@ -15,7 +15,7 @@ void icmp_send_port_unreachable(l3_id_t l3_id, uint32_t remote_ip, const uint8_t
     if (ip_header_len < sizeof(ipv4_hdr_t) || ip_header_len > 60) return;
     if (ipv4_is_unspecified(remote_ip) || ipv4_is_multicast(remote_ip) || ipv4_is_limited_broadcast(remote_ip)) return;
 
-    l3_ipv4_interface_t *l3 = l3_ipv4_find_by_id(l3_id);
+    l3_ipv4_interface_t *l3 = l3_v4(l3_id);
     if (!ipv4_l3_is_ready(l3)) return;
     if (l3->mask && ipv4_is_directed_broadcast(l3->ip, l3->mask, remote_ip)) return;
 
@@ -38,7 +38,8 @@ void icmp_send_port_unreachable(l3_id_t l3_id, uint32_t remote_ip, const uint8_t
         netpkt_unref(reply);
         return;
     }
-    wr_be16(out + 2u, checksum16(out, icmp_len));
+    uint16_t checksum = checksum16(out, icmp_len);
+    wr_be16(out + 2u, checksum);
 
     ip_tx_opts_t tx = {.target = {.l3_id = l3_id}, .scope = IP_TX_BOUND_L3};
     ipv4_send_packet(remote_ip, PROTO_ICMP, reply, &tx, IP_TTL_DEFAULT, 0, 0);
@@ -88,8 +89,7 @@ static void icmp_note_frag_needed(uint8_t ifindex, const uint8_t* raw, uint32_t 
     uint16_t remote_port = rd_be16(ports + 2);
 
     if (inner.protocol == PROTO_TCP) {
-        if (!tcp_icmp_validate(l3->l3_id, IP_VER4, &local_ip, &remote_ip, local_port, remote_port, rd_be32(ports + 4))) return;
-        tcp_icmp_error(l3->l3_id, IP_VER4, &local_ip, &remote_ip, local_port, remote_port, rd_be32(ports + 4), 3, 4);
+        if (!tcp_icmp_error(l3->l3_id, IP_VER4, &local_ip, &remote_ip, local_port, remote_port, rd_be32(ports + 4), 3, 4)) return;
     } else if (!udp_icmp_validate(l3->l3_id, IP_VER4, &local_ip, &remote_ip, local_port, remote_port, 3, 4)) return;
 
     uint16_t path_mtu = pmtu_note(l3->l3_id, l3->epoch, IP_VER4, &remote_ip, mtu);

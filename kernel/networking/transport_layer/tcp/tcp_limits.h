@@ -62,9 +62,11 @@ typedef struct {
 extern uint32_t tcp_ooo_global_bytes;
 extern uint32_t tcp_ooo_global_segs;
 extern uint32_t tcp_tx_global_bytes;
+extern uint32_t tcp_nagle_global_bytes;
 extern tcp_stats_t tcp_stats;
 
 uint32_t tcp_clamp_rcvbuf(uint32_t size);
+uint32_t tcp_clamp_sndbuf(uint32_t size);
 tcp_admit_result_t tcp_admit_syn(struct ksocket *listener, ip_version_t ver, const void *src_ip);
 tcp_admit_result_t tcp_admit_ooo(struct tcp_flow *flow, uint32_t increase, uint32_t remaining_nodes);
 void tcp_account_ooo_add(uint32_t bytes, uint32_t segs);

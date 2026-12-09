@@ -1,5 +1,6 @@
 #pragma once
 #include "types.h"
+#include "std/memory.h"
 #include "net/interface_types.h"
 #include "networking/interface_manager.h"
 
@@ -17,13 +18,20 @@ typedef enum {
     IPV6_MCAST_MLDV2_ROUTERS = 6,
 } ipv6_mcast_kind_t;
 
-bool ipv6_is_unspecified(const uint8_t ip[16]);
-bool ipv6_is_loopback(const uint8_t ip[16]);
-bool ipv6_is_multicast(const uint8_t ip[16]);
-bool ipv6_is_ula(const uint8_t ip[16]);
-bool ipv6_is_linklocal(const uint8_t ip[16]);
-int ipv6_cmp(const uint8_t a[16], const uint8_t b[16]);
-void ipv6_cpy(uint8_t dst[16], const uint8_t src[16]);
+static inline __attribute__((always_inline)) int ipv6_cmp(const uint8_t a[16], const uint8_t b[16]) { return memcmp(a, b, 16);}
+static inline __attribute__((always_inline)) bool ipv6_is_unspecified(const uint8_t ip[16]) {
+    static const uint8_t zero[16] = {0};
+    return ipv6_cmp(ip, zero) == 0;
+}
+
+static inline  __attribute__((always_inline)) bool ipv6_is_loopback(const uint8_t ip[16]) {
+    static const uint8_t loopback[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+    return ipv6_cmp(ip, loopback) == 0;
+}
+static inline  __attribute__((always_inline)) bool ipv6_is_multicast(const uint8_t ip[16]) { return ip[0] == 0xFF; }
+static inline __attribute__((always_inline)) bool ipv6_is_ula(const uint8_t ip[16]) { return (ip[0] & 0xFE) == 0xFC; }
+static inline  __attribute__((always_inline)) bool ipv6_is_linklocal(const uint8_t ip[16]) { return ip[0] == 0xFE && (ip[1] & 0xC0) == 0x80; }
+static inline __attribute__((always_inline)) void ipv6_cpy(uint8_t dst[16], const uint8_t src[16]) { memcpy(dst, src, 16); }
 int ipv6_common_prefix_len(const uint8_t a[16], const uint8_t b[16]);
 void ipv6_prefix_network(const uint8_t ip[16], uint8_t prefix_len, uint8_t out[16]);
 void ipv6_make_multicast(uint8_t scope, ipv6_mcast_kind_t kind, const uint8_t unicast[16], uint8_t out[16]);
@@ -32,7 +40,6 @@ bool ipv6_parse(const char* s, uint8_t out[16]);
 
 bool ipv6_l3_is_active(l3_ipv6_interface_t *v6);
 bool ipv6_l3_is_ready(l3_ipv6_interface_t *v6);
-bool ipv6_l3_is_tcp_usable(l3_ipv6_interface_t *v6);
 void ipv6_multicast_mac(const uint8_t ip[16], uint8_t mac[6]);
 void ipv6_make_lla_from_mac(uint8_t ifindex, uint8_t out[16]);
 
@@ -45,7 +52,7 @@ static inline int ipv6_is_placeholder_gua(const uint8_t ip[16]) {
 
 static inline void ipv6_make_placeholder_gua(uint8_t out[16]) {
     if (!out) return;
-    for (int i = 0; i < 16; i++) out[i] = 0;
+    memset(out, 0, 16);
     out[0] = 0x20;
     out[1] = 0x00;
 }
@@ -62,7 +69,7 @@ static inline bool ipv6_prefix_matches(const uint8_t a[16], const uint8_t b[16],
 
     const uint8_t full_bytes = prefix_len / 8;
     const uint8_t remaining_bits = prefix_len % 8;
-    for (uint8_t i = 0; i < full_bytes; i++) if (a[i] != b[i]) return false;
+    if (full_bytes && memcmp(a, b, full_bytes) != 0) return false;
 
     if (remaining_bits == 0) return true;
     const uint8_t mask = (uint8_t)(0xFF << (8 - remaining_bits));

@@ -18,10 +18,10 @@
 //eventually if needed, reactivate the process in net_proc
 
 typedef struct {
-    uint8_t used;
     socket_handle_t sock;
-    uint32_t due_ms;
     net_l4_endpoint dst;
+    uint32_t due_ms;
+    uint8_t used;
 } ssdp_pending_t;
 
 typedef struct {
@@ -34,8 +34,6 @@ static uint32_t ssdp_uptime_ms = 0;
 
 static uint32_t ssdp_host_v4 = IPV4_MCAST_SSDP;
 static uint8_t ssdp_host_v6[16];
-static ssdp_socket_entry_t ssdp_sockets[MAX_L3_INTERFACES];
-static uint16_t ssdp_socket_count = 0;
 
 #define SSDP_MAX_PENDING 64
 #define SSDP_RATE_WINDOW_MS 1000
@@ -43,11 +41,10 @@ static uint16_t ssdp_socket_count = 0;
 #define SSDP_NOTIFY_INTERVAL_MS 300000
 #define SSDP_RECV_BURST 8
 
-static ssdp_pending_t ssdp_pending[SSDP_MAX_PENDING];
 static uint32_t ssdp_rate_window_ms = 0;
 static uint32_t ssdp_rate_count = 0;
 
-static void ssdp_schedule_response(socket_handle_t sock, const net_l4_endpoint* src, uint32_t mx_ms) {
+static void ssdp_schedule_response(ssdp_pending_t* ssdp_pending, socket_handle_t sock, const net_l4_endpoint* src, uint32_t mx_ms) {
     if (!sock || !src) return;
     for (int i = 0; i < SSDP_MAX_PENDING; ++i) {
         if (!ssdp_pending[i].used) {
@@ -60,7 +57,7 @@ static void ssdp_schedule_response(socket_handle_t sock, const net_l4_endpoint* 
     }
 }
 
-static void ssdp_send_notify(bool alive) {
+static void ssdp_send_notify(const ssdp_socket_entry_t* ssdp_sockets, uint16_t ssdp_socket_count, bool alive) {
     string msg[2] = {{0}};
     net_l4_endpoint dst[2];
     make_ep(&ssdp_host_v4, 1900, IP_VER4, &dst[0]);
@@ -82,6 +79,9 @@ static void ssdp_send_notify(bool alive) {
 int ssdp_daemon_entry(int argc, char* argv[]) {
     (void)argc;
     (void)argv;
+    ssdp_socket_entry_t ssdp_sockets[MAX_L3_INTERFACES];
+    ssdp_pending_t ssdp_pending[SSDP_MAX_PENDING] = {0};
+    uint16_t ssdp_socket_count = 0;
     rng_init_random(&ssdp_rng);
 
     ipv6_make_multicast(0x02, IPV6_MCAST_SSDP, NULL, ssdp_host_v6);
@@ -95,7 +95,7 @@ int ssdp_daemon_entry(int argc, char* argv[]) {
             l3_ipv4_interface_t *v4 = l2->l3_v4[j];
             if (!ipv4_l3_is_ready(v4) || v4->is_localhost) continue;
 
-            socket_handle_t s = create_socket(PROTO_UDP, &(SocketOptions){.flags = SOCK_OPT_TTL | SOCK_OPT_NONBLOCK, .ttl = 2});
+            socket_handle_t s = create_socket(SOCKET_KIND_UDP, PROTO_UDP, &(SocketOptions){.flags = SOCK_OPT_TTL | SOCK_OPT_MULTICAST_HOPS | SOCK_OPT_NONBLOCK, .multicast_hops = 2, .ttl = 2});
             if (!s) continue;
 
             SockBindSpec spec;
@@ -124,7 +124,7 @@ int ssdp_daemon_entry(int argc, char* argv[]) {
             l3_ipv6_interface_t *v6 = l2->l3_v6[j];
             if (!ipv6_l3_is_ready(v6) || v6->is_localhost) continue;
 
-            socket_handle_t s = create_socket(PROTO_UDP, &(SocketOptions){.flags = SOCK_OPT_TTL | SOCK_OPT_NONBLOCK, .ttl = 2});
+            socket_handle_t s = create_socket(SOCKET_KIND_UDP, PROTO_UDP, &(SocketOptions){.flags = SOCK_OPT_TTL | SOCK_OPT_MULTICAST_HOPS | SOCK_OPT_NONBLOCK, .multicast_hops = 2, .ttl = 2});
             if (!s) continue;
 
             SockBindSpec spec;
@@ -152,11 +152,11 @@ int ssdp_daemon_entry(int argc, char* argv[]) {
 
     if (!ssdp_socket_count) return 1;
 
-    ssdp_send_notify(true);
+    ssdp_send_notify(ssdp_sockets, ssdp_socket_count, true);
     msleep(100);
-    ssdp_send_notify(true);
+    ssdp_send_notify(ssdp_sockets, ssdp_socket_count, true);
     msleep(100);
-    ssdp_send_notify(true);
+    ssdp_send_notify(ssdp_sockets, ssdp_socket_count, true);
 
     uint32_t notify_ms = 0;
     const uint32_t tick_ms = 50;
@@ -165,7 +165,7 @@ int ssdp_daemon_entry(int argc, char* argv[]) {
         notify_ms += tick_ms;
         if (notify_ms >= SSDP_NOTIFY_INTERVAL_MS) {
             notify_ms = 0;
-            ssdp_send_notify(true);
+            ssdp_send_notify(ssdp_sockets, ssdp_socket_count, true);
         }
 
         char buf[2048];
@@ -179,7 +179,7 @@ int ssdp_daemon_entry(int argc, char* argv[]) {
                 if (r < 0) break;
                 if (!r) continue;
                 buf[r] = 0;
-                if (ssdp_is_msearch(buf, (int)r)) ssdp_schedule_response(s, &src, ssdp_parse_mx_ms(buf, (int)r));
+                if (ssdp_is_msearch(buf, (int)r)) ssdp_schedule_response(ssdp_pending, s, &src, ssdp_parse_mx_ms(buf, (int)r));
             }
         }
 

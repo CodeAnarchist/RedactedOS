@@ -71,9 +71,10 @@ static void packet_socket_unregister(packet_socket_t* s) {
 static void packet_socket_clear_rx(packet_socket_t* s) {
     if (!s || !s->rx.buffer) return;
 
-    for (uint32_t i = 0; i < cring_size(&s->rx); i++) {
-        packet_rx_entry_t* entry = (packet_rx_entry_t*)cring_at(&s->rx, i);
-        if (entry && entry->pkt) netpkt_unref(entry->pkt);
+    packet_rx_entry_t* entry;
+    while ((entry = (packet_rx_entry_t*)cring_front(&s->rx))) {
+        if (entry->pkt) netpkt_unref(entry->pkt);
+        cring_drop(&s->rx);
     }
 
     release(s->rx.buffer);
@@ -111,27 +112,24 @@ static int32_t packet_set_filter(packet_socket_t* s, const void* value, uint32_t
 
 socket_impl_t socket_packet_create(ksocket_t* owner, const SocketOptions* extra) {
     if (!owner) return NULL;
-    if (socket_core_special_kind(owner) != SOCKET_SPECIAL_PACKET) return NULL;
+    if (socket_core_kind(owner) != SOCKET_KIND_PACKET) return NULL;
 
-    SockOptFlags supported = SOCK_OPT_RECV_TIMEOUT | SOCK_OPT_BUF_SIZE | SOCK_OPT_DEBUG | SOCK_OPT_FILTER | SOCK_OPT_SPECIAL | SOCK_OPT_NONBLOCK | SOCK_OPT_PACKET_TRUNK;
-    if (extra && (extra->flags & ~supported)) return NULL;
+    if (extra) {
+        if (extra->flags & ~SOCKET_PACKET_SUPPORTED_OPTIONS) return NULL;
+        if ((extra->flags & SOCK_OPT_DEBUG) && extra->debug_level > SOCK_DBG_ALL) return NULL;
+        if ((extra->flags & SOCK_OPT_BUF_SIZE) && !extra->buf_size) return NULL;
+    }
 
-    packet_socket_t* s = (packet_socket_t*)zalloc(sizeof(packet_socket_t));
+    packet_socket_t* s = (packet_socket_t*)zalloc(sizeof(*s));
     if (!s) return NULL;
 
     s->ownerSocket = owner;
-    s->options.flags = SOCK_OPT_SPECIAL;
-    s->options.special_kind = SOCKET_SPECIAL_PACKET;
     s->options.buf_size = PACKET_RX_DEFAULT_BUF_SIZE;
     s->bind_spec.kind = BIND_ANY;
     s->last_rx_spec.kind = BIND_ANY;
 
     if (extra) {
-        if ((extra->flags & SOCK_OPT_DEBUG) && extra->debug_level > SOCK_DBG_ALL) {
-            release(s);
-            return 0;
-        }
-        if (extra->flags & SOCK_OPT_DEBUG) {
+        if ((extra->flags & SOCK_OPT_DEBUG) && extra->debug_level != SOCK_DBG_OFF) {
             s->options.flags |= SOCK_OPT_DEBUG;
             s->options.debug_level = extra->debug_level;
         }
@@ -142,10 +140,6 @@ socket_impl_t socket_packet_create(ksocket_t* owner, const SocketOptions* extra)
         if (extra->flags & SOCK_OPT_NONBLOCK) s->options.flags |= SOCK_OPT_NONBLOCK;
         if (extra->flags & SOCK_OPT_PACKET_TRUNK) s->options.flags |= SOCK_OPT_PACKET_TRUNK;
         if (extra->flags & SOCK_OPT_BUF_SIZE) {
-            if (!extra->buf_size) {
-                release(s);
-                return 0;
-            }
             s->options.flags |= SOCK_OPT_BUF_SIZE;
             s->options.buf_size = extra->buf_size;
         }
@@ -215,17 +209,7 @@ int32_t socket_setopt_packet(socket_impl_t sh, SockOptFlags opt, const void* val
         case SOCK_OPT_FILTER:
             return packet_set_filter(s, value, len);
         case SOCK_OPT_BUF_SIZE:
-        case SOCK_OPT_SEND_TIMEOUT:
-        case SOCK_OPT_SEND_BUF_SIZE:
-        case SOCK_OPT_KEEPALIVE:
-        case SOCK_OPT_TCP_NO_DELAY:
-        case SOCK_OPT_BROADCAST_ALLOWED:
-        case SOCK_OPT_SPECIAL:
-        case SOCK_OPT_MCAST_JOIN:
-        case SOCK_OPT_MCAST_LEAVE:
-        case SOCK_OPT_DONTFRAG:
-        case SOCK_OPT_TTL:
-            return SOCK_ERR_UNSUP;
+            return SOCK_ERR_STATE;
         default:
             return SOCK_ERR_INVAL;
     }
@@ -260,36 +244,8 @@ int32_t socket_getopt_packet(socket_impl_t sh, int32_t opt, void* value, uint32_
         case SOCK_GET_OPT_NONBLOCK:
         case SOCK_GET_OPT_PACKET_TRUNK:
             return socket_common_options_get(&s->options, opt, value, len);
-        case SOCK_GET_CONNECTED:
-        case SOCK_GET_LISTENING:
-        case SOCK_GET_LOCAL_PORT:
-        case SOCK_GET_SEND_QUEUED:
-        case SOCK_GET_OPT_SEND_TIMEOUT:
-        case SOCK_GET_OPT_SEND_BUF_SIZE:
-        case SOCK_GET_OPT_KEEPALIVE:
-        case SOCK_GET_OPT_TCP_NO_DELAY:
-        case SOCK_GET_OPT_BROADCAST_ALLOWED:
-        case SOCK_GET_OPT_DONTFRAG:
-        case SOCK_GET_OPT_TTL:
-        case SOCK_GET_MCAST_GROUPS:
-        case SOCK_GET_TCP_CWND:
-        case SOCK_GET_TCP_SSTHRESH:
-        case SOCK_GET_TCP_RTO_MS:
-        case SOCK_GET_IP_PATH_MTU:
-        case SOCK_GET_OPT_TCP_KEEPIDLE:
-        case SOCK_GET_OPT_TCP_KEEPINTVL:
-        case SOCK_GET_OPT_TCP_KEEPCNT:
-        case SOCK_GET_OPT_TCP_USER_TIMEOUT:
-        case SOCK_GET_OPT_TCP_QUICKACK:
-        case SOCK_GET_OPT_TCP_CORK:
-        case SOCK_GET_TCP_STATE:
-        case SOCK_GET_TCP_MSS:
-        case SOCK_GET_TCP_RTT_MS:
-        case SOCK_GET_TCP_RETRANSMITS:
-        case SOCK_GET_TCP_URGENT_REMAINING:
-            return SOCK_ERR_UNSUP;
         default:
-            return SOCK_ERR_INVAL;
+            return SOCK_ERR_UNSUP;
     }
 
     return socket_common_get_value(&v, sizeof(v), value, len);
@@ -299,28 +255,36 @@ int32_t socket_bind_packet(socket_impl_t sh, const SockBindSpec* spec) {
     packet_socket_t* s = (packet_socket_t*)sh;
     if (!s || !spec) return SOCK_ERR_INVAL;
 
-    SockBindSpec next;
-    memset(&next, 0, sizeof(next));
-
-    if (spec->kind == BIND_ANY) {
-        next.kind = BIND_ANY;
-        s->bind_spec = next;
-        s->bind_generation = 0;
-        memset(&s->last_rx_spec, 0, sizeof(s->last_rx_spec));
-        s->last_rx_spec.kind = BIND_ANY;
-        return SOCK_OK;
+    irq_flags_t irq = irq_save_disable();
+    if (socket_core_is_closing(s->ownerSocket)) {
+        irq_restore(irq);
+        return SOCK_ERR_STATE;
     }
 
-    if (spec->kind != BIND_L2 || !spec->ifindex) return SOCK_ERR_INVAL;
+    SockBindSpec next = {0};
+    uint32_t generation = 0;
+    if (spec->kind == BIND_ANY) next.kind = BIND_ANY;
+    else {
+        if (spec->kind != BIND_L2 || !spec->ifindex) {
+            irq_restore(irq);
+            return SOCK_ERR_INVAL;
+        }
 
-    next.kind = BIND_L2;
-    next.ifindex = spec->ifindex;
-    l2_interface_t* l2 = l2_interface_find_by_index(next.ifindex);
-    if (!l2) return SOCK_ERR_INVAL;
+        l2_interface_t* l2 = l2_interface_find_by_index(spec->ifindex);
+        if (!l2) {
+            irq_restore(irq);
+            return SOCK_ERR_INVAL;
+        }
+        next.kind = BIND_L2;
+        next.ifindex = spec->ifindex;
+        generation = l2->generation;
+    }
+
     s->bind_spec = next;
-    s->bind_generation = l2->generation;
+    s->bind_generation = generation;
     memset(&s->last_rx_spec, 0, sizeof(s->last_rx_spec));
     s->last_rx_spec.kind = BIND_ANY;
+    irq_restore(irq);
     return SOCK_OK;
 }
 
@@ -492,7 +456,13 @@ bool socket_packet_input(uint8_t ifindex, netpkt_t* pkt) {
 
     netpkt_t* view = netpkt_view(pkt, 0, frame.raw_len);
     if (!view) {
-        for (int i = 0; i < n; i++) socket_core_put(targets[i].socket->ownerSocket);
+        for (int i = 0; i < n; i++) {
+            packet_socket_t* s = targets[i].socket;
+            irq_flags_t drop_irq = irq_save_disable();
+            s->ownerSocket->statistics.bytes_dropped += frame.raw_len;
+            irq_restore(drop_irq);
+            socket_core_put(s->ownerSocket);
+        }
         return false;
     }
 
@@ -503,6 +473,9 @@ bool socket_packet_input(uint8_t ifindex, netpkt_t* pkt) {
         uint32_t limit = s->options.buf_size ? s->options.buf_size : PACKET_RX_DEFAULT_BUF_SIZE;
         uint32_t pkt_len = target->strip_vlan ? frame.logical_len : frame.raw_len;
         if (pkt_len > limit) {
+            irq_flags_t drop_irq = irq_save_disable();
+            s->ownerSocket->statistics.bytes_dropped += pkt_len;
+            irq_restore(drop_irq);
             socket_core_put(s->ownerSocket);
             continue;
         }
@@ -510,18 +483,20 @@ bool socket_packet_input(uint8_t ifindex, netpkt_t* pkt) {
         irq = irq_save_disable();
         l2_interface_t* source = l2_interface_find_by_index(target->ifindex);
         bool same_bind = s->bind_spec.kind != BIND_L2 || s->bind_generation == target->generation;
-        bool can_queue = !socket_core_is_closing(s->ownerSocket) && source && source->generation == target->generation && same_bind && s->rx.buffer && s->rx_bytes <= limit - pkt_len;
-        if (can_queue) {
-            packet_rx_entry_t* entry = (packet_rx_entry_t*)cring_push_slot(&s->rx);
-            if (entry) {
-                netpkt_ref(view);
-                entry->pkt = view;
-                entry->ifindex = target->ifindex;
-                entry->generation = target->generation;
-                entry->strip_vlan = target->strip_vlan;
-                s->rx_bytes += pkt_len;
-                delivered = true;
-            }
+        if (!socket_core_is_closing(s->ownerSocket) && source && source->generation == target->generation && same_bind && s->rx.buffer) {
+            if (s->rx_bytes <= limit - pkt_len) {
+                packet_rx_entry_t* entry = (packet_rx_entry_t*)cring_push_slot(&s->rx);
+                if (entry) {
+                    netpkt_ref(view);
+                    entry->pkt = view;
+                    entry->ifindex = target->ifindex;
+                    entry->generation = target->generation;
+                    entry->strip_vlan = target->strip_vlan;
+                    s->rx_bytes += pkt_len;
+                    s->ownerSocket->statistics.received_packets++;
+                    delivered = true;
+                } else s->ownerSocket->statistics.bytes_dropped += pkt_len;
+            } else s->ownerSocket->statistics.bytes_dropped += pkt_len;
         }
         irq_restore(irq);
         socket_core_put(s->ownerSocket);

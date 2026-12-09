@@ -42,7 +42,6 @@ void dns_cache_put_ip(l3_id_t l3_id, const char* name, uint16_t rr_type,const ui
     char norm[128];
     if (!dns_wire_name_normalize(name, norm, sizeof(norm))) return;
     uint32_t nlen = strlen(norm);
-    if (!nlen) return;
     if (!ttl_ms) return;
     uint32_t addr_len = rr_type == DNS_TYPE_A ? 4 : 16;
 
@@ -118,7 +117,6 @@ bool dns_cache_get_ip(l3_id_t l3_id, const char* name, uint16_t rr_type, uint8_t
     char norm[128];
     if (!dns_wire_name_normalize(name, norm, sizeof(norm))) return false;
     uint32_t nlen = strlen(norm);
-    if (!nlen) return false;
     if (nlen == 9 && !memcmp(norm, "localhost", 9)) {
         l3_id = 0;
         epoch = 0;

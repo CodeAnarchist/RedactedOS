@@ -1,6 +1,7 @@
 #include "ntp.h"
 #include "exceptions/timer.h"
 #include "std/memory.h"
+#include "alloc/allocate.h"
 #include "networking/interface_manager.h"
 #include "networking/internet_layer/ipv4_utils.h"
 #include "networking/internet_layer/ipv6_utils.h"
@@ -70,7 +71,6 @@ typedef struct {
     uint64_t last_server_time_us;
     int64_t last_filt_offset_us;
     ntp_sample_t filt[NTP_FILTER_N];
-    uint8_t count;
     uint64_t best_delay_us;
     uint64_t jitter_us;
     uint64_t root_distance_us;
@@ -80,18 +80,18 @@ typedef struct {
     uint64_t suspect_mono_us;
     uint64_t suspect_server_us;
     uint64_t suspect_distance_us;
+    uint8_t count;
     uint8_t suspect_votes;
     bool suspect_valid;
 } ntp_peer_t;
 
 typedef struct {
     net_l4_endpoint endpoint;
-    l3_id_t l3_id;
     uint64_t rate_until_mono_us;
     uint64_t last_seen_mono_us;
+    l3_id_t l3_id;
     uint8_t rate_backoff;
     bool denied;
-    bool used;
 } ntp_rule_t;
 
 typedef struct {
@@ -104,7 +104,9 @@ typedef struct {
 //https://www.rfc-editor.org/info/rfc5905/
 //TODO full RFC 5905 clock filter and multisource select
 static ntp_peer_t g_peers[NTP_MAX_CANDIDATES];
-static ntp_rule_t g_rules[NTP_MAX_RULES];
+static ntp_rule_t* g_rules;
+static uint32_t g_rule_count;
+static uint32_t g_rule_cap;
 static uint32_t g_failed_l2_mask;
 static uint8_t g_selected_l2_ifindex;
 
@@ -188,12 +190,12 @@ static bool ntp_valid_server_response(const ntp_packet_t* r, uint64_t expected_o
 
 static bool ntp_server_l3_valid(const ntp_server_t* server) {
     if (server->endpoint.ver == IP_VER4) {
-        l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(server->l3_id);
+        l3_ipv4_interface_t* v4 = l3_v4(server->l3_id);
         return ipv4_l3_is_ready(v4) && v4->epoch == server->l3_epoch;
     }
 
     if (server->endpoint.ver == IP_VER6) {
-        l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(server->l3_id);
+        l3_ipv6_interface_t* v6 = l3_v6(server->l3_id);
         return ipv6_l3_is_ready(v6) && v6->epoch == server->l3_epoch;
     }
 
@@ -247,15 +249,9 @@ static uint32_t discover_servers(ntp_server_t out[NTP_MAX_CANDIDATES], uint32_t 
                 l3_id_t src_l3 = ip->l3_id;
                 uint32_t src_epoch = ip->epoch;
                 if (ipv6_is_linklocal(server)) {
-                    src_l3 = 0;
-                    src_epoch = 0;
-                    for (int k = 0; k < (int)N_ARR(l2->l3_v6); k++) {
-                        l3_ipv6_interface_t* candidate = l2->l3_v6[k];
-                        if (!ipv6_l3_is_ready(candidate) || !ipv6_is_linklocal(candidate->ip)) continue;
-                        src_l3 = candidate->l3_id;
-                        src_epoch = candidate->epoch;
-                        break;
-                    }
+                    l3_ipv6_interface_t* candidate = l2_ipv6_ready_linklocal(l2);
+                    src_l3 = candidate ? candidate->l3_id : 0;
+                    src_epoch = candidate ? candidate->epoch : 0;
                 }
                 if (src_l3) ntp_server_add(v6, &v6n, server, IP_VER6, src_l3, src_epoch);
             }
@@ -293,18 +289,15 @@ static uint32_t discover_servers(ntp_server_t out[NTP_MAX_CANDIDATES], uint32_t 
 }
 
 static ntp_rule_t* ntp_rule_for(const ntp_server_t* server, uint64_t now_us) {
-    ntp_rule_t* empty = 0;
     ntp_rule_t* evict = 0;
     ntp_rule_t* old_denied = 0;
-    for (uint32_t i = 0; i < NTP_MAX_RULES; i++) {
+    for (uint32_t i = 0; i < g_rule_count; i++) {
         ntp_rule_t* r = &g_rules[i];
-        if (r->used && r->l3_id == server->l3_id && net_ep_equal(&r->endpoint, &server->endpoint)) {
+        if (r->l3_id == server->l3_id && net_ep_equal(&r->endpoint, &server->endpoint)) {
             r->last_seen_mono_us = now_us;
             return r;
         }
-        if (!r->used && !empty) empty = r;
-        if (!r->used) continue;
-        if (!r->denied && now_us < r->rate_until_mono_us) continue;
+        if (g_rule_count < NTP_MAX_RULES || (!r->denied && now_us < r->rate_until_mono_us)) continue;
         int selected = 0;
         for (uint32_t j = 0; j < NTP_MAX_CANDIDATES; j++) {
             if (g_peers[j].server.l3_id == r->l3_id && net_ep_equal(&r->endpoint, &g_peers[j].server.endpoint)) {
@@ -317,10 +310,22 @@ static ntp_rule_t* ntp_rule_for(const ntp_server_t* server, uint64_t now_us) {
             if (!old_denied || r->last_seen_mono_us < old_denied->last_seen_mono_us) old_denied = r;
         } else if (!evict || r->last_seen_mono_us < evict->last_seen_mono_us) evict = r;
     }
-    ntp_rule_t* r = empty ? empty : (evict ? evict : old_denied);
-    if (!r) return NULL;
+    ntp_rule_t* r ;
+    if (g_rule_count < NTP_MAX_RULES) {
+        if (g_rule_count == g_rule_cap) {
+            uint32_t cap = g_rule_cap ? g_rule_cap * 2 : NTP_MAX_CANDIDATES;
+            if (cap > NTP_MAX_RULES) cap = NTP_MAX_RULES;
+            ntp_rule_t* rules = reallocate(g_rules, cap * sizeof(*rules));
+            if (!rules) return NULL;
+            g_rules = rules;
+            g_rule_cap = cap;
+        }
+        r = &g_rules[g_rule_count++];
+    } else { 
+        r = evict ? evict : old_denied;
+        if (!r) return NULL;
+    }
     memset(r, 0, sizeof(*r));
-    r->used = true;
     r->endpoint = server->endpoint;
     r->l3_id = server->l3_id;
     r->last_seen_mono_us = now_us;
@@ -453,7 +458,7 @@ ntp_result_t ntp_poll_once(uint32_t timeout_ms){
                 continue;
             }
 
-            socket_handle_t sock = create_socket(PROTO_UDP, &(SocketOptions){.flags = SOCK_OPT_NONBLOCK});
+            socket_handle_t sock = create_socket(SOCKET_KIND_UDP, PROTO_UDP, &(SocketOptions){.flags = SOCK_OPT_NONBLOCK});
             if (!sock) {
                 best_err = NTP_ERR_SOCKET;
                 continue;

@@ -87,10 +87,10 @@ void mdns_instance_name(char* out, uint32_t out_cap, const mdns_service_t* s, ui
 }
 
 l2_interface_t* mdns_l2(l3_id_t l3_id) {
-    l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(l3_id);
+    l3_ipv4_interface_t* v4 = l3_v4(l3_id);
     if (ipv4_l3_is_ready(v4)) return v4->l2;
 
-    l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(l3_id);
+    l3_ipv6_interface_t* v6 = l3_v6(l3_id);
     return ipv6_l3_is_ready(v6) ? v6->l2 : NULL;
 }
 
@@ -153,7 +153,7 @@ static bool mdns_label_ok(const char *s, uint32_t max_len) {
 static bool mdns_instance_ok(const char *s) {
     if (!s) return false;
     uint32_t len = strlen(s);
-    if (!len || len >= 64 || len > 63) return false;
+    if (!len || len >= 64) return false;
     for (uint32_t i = 0; i < len; i++) {
         char c = s[i];
         if (c < 32 || c == '.') return false;
@@ -468,7 +468,7 @@ bool mdns_deregister_service(const char *instance, const char *service, const ch
     return false;
 }
 
-void mdns_reprobe(uint32_t l2_mask) {
+void mdns_network_changed(uint32_t l2_mask, uint32_t retained_mask) {
     for (uint32_t i = 0; i < MDNS_RECENT_RR_MAX; i++) {
         mdns_recent_rr_t *e = &g_mdns_recent_rr[i];
         if (e->used && e->l2_slot < MAX_L2_INTERFACES && (l2_mask & (1u << e->l2_slot))) memset(e, 0, sizeof(*e));
@@ -477,6 +477,18 @@ void mdns_reprobe(uint32_t l2_mask) {
     uint32_t delay_ms = mdns_probe_jitter();
     for (uint32_t slot = 0; slot < MAX_L2_INTERFACES; slot++) {
         if (!(l2_mask & (1u << slot))) continue;
+        if (retained_mask & (1u << slot)) {
+            mdns_link_state_t* host = &g_mdns_host_link[slot];
+            if (host->probe.ready) host->announce_left = MDNS_ANNOUNCE_BURST; 
+            host->last_tx_ms = 0;
+            for (uint32_t i = 0; i < MDNS_MAX_SERVICES; i++) {
+                mdns_service_t* service = &g_mdns_services[i];
+                if (!service->used || !service->active) continue;
+                if (service->link[slot].probe.ready) service->link[slot].announce_left = MDNS_ANNOUNCE_BURST;
+                service->link[slot].last_tx_ms = 0;
+            }
+            continue;
+        }
 
         bool active = false;
         g_mdns_host_link[slot].announce_left = 0;

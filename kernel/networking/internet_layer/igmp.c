@@ -58,11 +58,11 @@ typedef struct __attribute__((packed)) {
 } igmpv3_record_t;
 
 typedef struct {
-    uint8_t used;
-    uint8_t ifindex;
     uint32_t group;
     uint32_t query_due_ms;
     uint32_t unsolicited_due_ms;
+    uint8_t used;
+    uint8_t ifindex;
     uint8_t query_pending;
     uint8_t query_source_count;
     uint8_t unsolicited_left;
@@ -104,7 +104,7 @@ static bool igmp_send_message(uint8_t ifindex, uint32_t dst, const void* msg, ui
     ipv4_tx_plan_t plan;
     if (!ipv4_build_tx_plan(dst, &tx, &plan)) return false;
 
-    l3_ipv4_interface_t* l3 = l3_ipv4_find_by_id(plan.l3_id);
+    l3_ipv4_interface_t* l3 = l3_v4(plan.l3_id);
     if (!ipv4_l3_is_ready(l3)) return false;
 
     const uint32_t ip_header_len = sizeof(ipv4_hdr_t) + 4;
@@ -250,15 +250,7 @@ static int igmp_daemon_entry(int argc, char* argv[]) {
             if (!s->used) continue;
 
             l2_interface_t* l2 = l2_interface_find_by_index(s->ifindex);
-            bool still_joined = false;
-            if (l2) {
-                for (int j = 0; j < (int)l2->ipv4_mcast_count; j++) {
-                    if (l2->ipv4_mcast[j] == s->group) {
-                        still_joined = true;
-                        break;
-                    }
-                }
-            }
+            bool still_joined = l2_ipv4_mcast_has(l2, s->group);
             if (!still_joined) {
                 s->query_pending = 0;
                 if (s->unsolicited_kind == IGMP_REPORT_JOIN) s->unsolicited_left = 0;
@@ -363,8 +355,7 @@ static bool igmp_dest_assigned(uint8_t ifindex, uint32_t dst) {
         if (!ipv4_l3_is_active(v4)) continue;
         if (v4->ip == dst) return 1;
     }
-    for (int i = 0; i < (int)l2->ipv4_mcast_count; i++) if (l2->ipv4_mcast[i] == dst) return true;
-    return false;
+    return l2_ipv4_mcast_has(l2, dst);
 }
 
 static void schedule_report(uint8_t ifindex, uint32_t group, uint32_t max_ms, const uint32_t* sources, uint16_t source_count) {
@@ -434,7 +425,7 @@ void igmp_input(uint8_t ifindex, uint32_t src, uint32_t dst, const uint8_t* ip_h
     if (ip_header && ip_header_len >= sizeof(ip)) memcpy(&ip, ip_header, sizeof(ip));
 
     uint8_t type = hdr[0];
-    uint32_t group = rd_be32(hdr + 4);
+    uint32_t group = rd_be32(hdr + offsetof(igmp_hdr_t, group));
 
     if (type == IGMP_TYPE_V1_REPORT || type == IGMP_TYPE_V2_REPORT) {
         if (ip.ttl == 1 && igmp_compat_mode(ifindex, get_time()) != 3) { 

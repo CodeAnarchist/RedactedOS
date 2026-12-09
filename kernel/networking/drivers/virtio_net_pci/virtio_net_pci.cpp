@@ -30,6 +30,12 @@ typedef struct __attribute__((packed)) virtio_net_ctrl_ack_t {
     uint8_t ack;
 } virtio_net_ctrl_ack_t;
 
+static struct {
+    uint32_t unicast_count;
+    uint32_t multicast_count;
+    uint8_t macs[64 * 6];
+} mcast_payload __attribute__((aligned(16)));
+
 #define VIRTIO_NET_CTRL_RX 0
 #define VIRTIO_NET_CTRL_MAC 1
 
@@ -47,15 +53,19 @@ void virtio_net_rx_free(void* ctx, uintptr_t base) {
     uintptr_t off = base - (uintptr_t)driver->rx_pool;
     if (off % RX_BUF_SIZE) return;
 
-    uint32_t desc_index = (uint32_t)(off/RX_BUF_SIZE);
+    uintptr_t desc_index = off/RX_BUF_SIZE;
     if (desc_index >= driver->rx_qsz) return;
 
+    driver->recycle_rx(desc_index);
+}
+
+void VirtioNetDriver::recycle_rx(uint16_t desc_index){
     irq_flags_t flags = irq_save_disable();
-    uint16_t aidx = driver->rx_avail->idx;
-    driver->rx_avail->ring[aidx % driver->rx_qsz] = (uint16_t)desc_index;
+    uint16_t aidx = rx_avail->idx;
+    rx_avail->ring[aidx % rx_qsz] = (uint16_t)desc_index;
     asm volatile ("dmb ishst" ::: "memory");
-    driver->rx_avail->idx = (uint16_t)(aidx + 1);
-    driver->rx_notify_pending = true;
+    rx_avail->idx = (uint16_t)(aidx + 1);
+    rx_notify_pending = true;
     irq_restore(flags);
 }
 
@@ -67,16 +77,12 @@ bool virtio_net_ctrl_send(virtio_device* dev, uint8_t cls, uint8_t cmd, const vo
     hdr.cmd = cmd;
 
     uint32_t in_len = (uint32_t)sizeof(hdr) + payload_len;
-    uint8_t* in = (uint8_t*)kalloc(dev->memory_page, (size_t)in_len, ALIGN_16B, MEM_PRIV_KERNEL);
+    uint32_t alloc_len = in_len + (uint32_t)sizeof(virtio_net_ctrl_ack_t);
+    uint8_t* in = (uint8_t*)kalloc(dev->memory_page, alloc_len, ALIGN_16B, MEM_PRIV_KERNEL);
     if (!in) return false;
     memcpy(in, &hdr, sizeof(hdr));
     if (payload_len && payload) memcpy(in + sizeof(hdr), payload, payload_len);
-
-    virtio_net_ctrl_ack_t* ack = (virtio_net_ctrl_ack_t*)kalloc(dev->memory_page, sizeof(virtio_net_ctrl_ack_t), ALIGN_16B, MEM_PRIV_KERNEL);
-    if (!ack) {
-        kfree(in, in_len);
-        return false;
-    }
+    virtio_net_ctrl_ack_t* ack = (virtio_net_ctrl_ack_t*)(in+in_len);
     ack->ack = 1;
 
     virtio_buf bufs[2];
@@ -87,8 +93,7 @@ bool virtio_net_ctrl_send(virtio_device* dev, uint8_t cls, uint8_t cmd, const vo
     bool ok = virtio_send_nd(dev, bufs, 2);
     bool aok = (ack->ack == 0);
 
-    kfree(ack, sizeof(virtio_net_ctrl_ack_t));
-    kfree(in, in_len);
+    kfree(in, alloc_len);
     return ok && aok;
 }
 
@@ -102,6 +107,8 @@ bool VirtioNetDriver::init_at(uint64_t addr, uint32_t irq_base_vector) {
     verbose = false;
     ctrl_vq = false;
     ctrl_rx = false;
+    ctrl_configured = false;
+    ctrl_allmulti = false;
     header_size = sizeof(virtio_net_hdr_t);
     mtu = 1500;
     speed_mbps = 0xFFFFFFFFu;
@@ -130,10 +137,11 @@ bool VirtioNetDriver::init_at(uint64_t addr, uint32_t irq_base_vector) {
     virtio_get_capabilities(&vnp_net_dev, addr, &mmio_addr, &mmio_size);
     kprintfv("[virtio-net] mmio=%x size=%x",(uintptr_t)mmio_addr,(uintptr_t)mmio_size);
 
-    if (vnp_net_dev.common_cfg) pci_register(((uintptr_t)vnp_net_dev.common_cfg) & ~(uintptr_t)(PAGE_SIZE-1), PAGE_SIZE);
-    if (vnp_net_dev.device_cfg) pci_register(((uintptr_t)vnp_net_dev.device_cfg) & ~(uintptr_t)(PAGE_SIZE-1), PAGE_SIZE);
-    if (vnp_net_dev.notify_cfg) pci_register(((uintptr_t)vnp_net_dev.notify_cfg) & ~(uintptr_t)(PAGE_SIZE-1), PAGE_SIZE);
-    if (vnp_net_dev.isr_cfg) pci_register(((uintptr_t)vnp_net_dev.isr_cfg) & ~(uintptr_t)(PAGE_SIZE-1), PAGE_SIZE);
+    if (!vnp_net_dev.common_cfg || !vnp_net_dev.device_cfg || !vnp_net_dev.notify_cfg) return false;
+    pci_register(ALIGN_DOWN((uintptr_t)vnp_net_dev.common_cfg, PAGE_SIZE), PAGE_SIZE);
+    pci_register(ALIGN_DOWN((uintptr_t)vnp_net_dev.device_cfg, PAGE_SIZE), PAGE_SIZE);
+    pci_register(ALIGN_DOWN((uintptr_t)vnp_net_dev.notify_cfg, PAGE_SIZE), PAGE_SIZE);
+    if (vnp_net_dev.isr_cfg) pci_register(ALIGN_DOWN((uintptr_t)vnp_net_dev.isr_cfg, PAGE_SIZE), PAGE_SIZE);
 
     uint8_t interrupts_ok = pci_setup_interrupts(addr, irq_base_vector, 2);
     if (!interrupts_ok){
@@ -182,6 +190,8 @@ bool VirtioNetDriver::init_at(uint64_t addr, uint32_t irq_base_vector) {
 
     if (RECEIVE_QUEUE >= vnp_net_dev.num_queues) return false;
     if (!vnp_net_dev.queues[RECEIVE_QUEUE].valid) return false;
+    if (TRANSMIT_QUEUE >= vnp_net_dev.num_queues) return false;
+    if (!vnp_net_dev.queues[TRANSMIT_QUEUE].valid) return false;
 
     rx_qsz = vnp_net_dev.queues[RECEIVE_QUEUE].size;
     rx_desc = vnp_net_dev.queues[RECEIVE_QUEUE].desc;
@@ -218,9 +228,6 @@ bool VirtioNetDriver::init_at(uint64_t addr, uint32_t irq_base_vector) {
     vnp_net_dev.common_cfg->queue_msix_vector = 0;
     kprintfv("[virtio-net] RX vector=%u",vnp_net_dev.common_cfg->queue_msix_vector);
     if (vnp_net_dev.common_cfg->queue_msix_vector != 0) return false;
-
-    if (TRANSMIT_QUEUE >= vnp_net_dev.num_queues) return false;
-    if (!vnp_net_dev.queues[TRANSMIT_QUEUE].valid) return false;
 
     tx_qsz = vnp_net_dev.queues[TRANSMIT_QUEUE].size;
     tx_desc = vnp_net_dev.queues[TRANSMIT_QUEUE].desc;
@@ -293,7 +300,7 @@ bool VirtioNetDriver::init_at(uint64_t addr, uint32_t irq_base_vector) {
     asm volatile ("dsb sy" ::: "memory");
 
     virtio_notify_queue(&vnp_net_dev, RECEIVE_QUEUE);
-    if (ctrl_vq && ctrl_rx) (void)sync_multicast((const uint8_t*)0, 0);
+    if (ctrl_vq && ctrl_rx && !sync_multicast((const uint8_t*)0, 0)) kprintf("[virtio-net] initial multicast sync failed");
     return true;
 }
 
@@ -312,13 +319,51 @@ uint16_t VirtioNetDriver::get_header_size() const {
     return header_size;
 }
 
+bool VirtioNetDriver::get_carrier_up() const {
+    if (!(vnp_net_dev.negotiated_features & (1ULL << VIRTIO_NET_F_STATUS))) return true;
+    if (!vnp_net_dev.common_cfg || !vnp_net_dev.device_cfg) return false;
+    volatile virtio_net_config* cfg = (volatile virtio_net_config*)vnp_net_dev.device_cfg;
+    uint8_t before, after;
+    uint16_t status;
+    do {
+        before = vnp_net_dev.common_cfg->config_generation;
+        status = cfg->status;
+        after = vnp_net_dev.common_cfg->config_generation;
+    } while (before != after);
+    return (status & VIRTIO_NET_S_LINK_UP) != 0;
+}
+
 const char* VirtioNetDriver::hw_ifname() const {
     return hw_name;
 }
 
-uint32_t VirtioNetDriver::get_speed_mbps() const { return speed_mbps; }
+uint32_t VirtioNetDriver::get_speed_mbps() const {
+    if (!(vnp_net_dev.negotiated_features & (1ULL << VIRTIO_NET_F_SPEED_DUPLEX))) return speed_mbps;
+    if (!vnp_net_dev.common_cfg || !vnp_net_dev.device_cfg) return speed_mbps;
+    volatile virtio_net_config* cfg = (volatile virtio_net_config*)vnp_net_dev.device_cfg;
+    uint8_t before, after;
+    uint32_t speed;
+    do {
+        before = vnp_net_dev.common_cfg->config_generation;
+        speed = cfg->speed;
+        after = vnp_net_dev.common_cfg->config_generation;
+    } while (before != after);
+    return speed;
+}
 
 uint8_t VirtioNetDriver::get_duplex() const {
+    if ((vnp_net_dev.negotiated_features & (1ULL << VIRTIO_NET_F_SPEED_DUPLEX)) && vnp_net_dev.common_cfg && vnp_net_dev.device_cfg) {
+        volatile virtio_net_config* cfg = (volatile virtio_net_config*)vnp_net_dev.device_cfg;
+        uint8_t before, after;
+        uint8_t dpx;
+        do {
+            before = vnp_net_dev.common_cfg->config_generation;
+            dpx = cfg->duplex;
+            after = vnp_net_dev.common_cfg->config_generation;
+        } while (before != after);
+        if (dpx <= 1) return dpx;
+        return 0xFF;
+    }
     switch (duplex) {
         case LINK_DUPLEX_HALF: return 0;
         case LINK_DUPLEX_FULL: return 1;
@@ -343,20 +388,28 @@ netpkt_t* VirtioNetDriver::handle_receive_packet(){
         last_used_receive_idx++;
 
         if (desc_index >= rx_qsz) continue;
-        uintptr_t buf = (uintptr_t)PHYS_TO_VIRT_P((void*)rx_desc[desc_index].addr);
-        if (total_len <= (uint32_t)header_size || total_len > rx_desc[desc_index].len) {
-            virtio_net_rx_free(this, buf);
+        if (total_len <= header_size || total_len > rx_desc[desc_index].len) {
+            recycle_rx(desc_index);
             continue;
         }
 
+        uintptr_t buf = (uintptr_t)rx_pool + desc_index * RX_BUF_SIZE;
         uint32_t payload_len = total_len - (uint32_t)header_size;
-        netpkt_t* pkt = netpkt_wrap(buf, RX_BUF_SIZE, header_size, payload_len, virtio_net_rx_free, this);
-        if (!pkt) {
-            virtio_net_rx_free(this, buf);
+        uint16_t held = rx_qsz + last_used_receive_idx - rx_avail->idx;
+        if (held * 10 < rx_qsz * 9) { //TODO should this be in nic config?
+            netpkt_t* pkt = netpkt_wrap(buf, RX_BUF_SIZE, header_size, payload_len, virtio_net_rx_free, this);
+            if (pkt) return pkt;
+            recycle_rx(desc_index);
             return nullptr;
         }
 
-        return pkt;
+        netpkt_t* pkt = netpkt_alloc(payload_len, header_size, 0);
+        void* data = pkt ? netpkt_put(pkt, payload_len) : nullptr;
+        if (data) memcpy(data, (const void*)(buf+header_size), payload_len);
+        recycle_rx(desc_index);
+        if (data) return pkt;   
+        netpkt_unref(pkt);
+        return nullptr;
     }
     return nullptr;
 }
@@ -408,20 +461,12 @@ netdev_tx_result_t VirtioNetDriver::send_packet(netpkt_t* packet){
         return NETDEV_TX_BUSY;
     }
 
+    if (netpkt_headroom(packet) < header_size) return NETDEV_TX_DROP;
+    void* hdr = netpkt_push_header(packet, header_size);
+    if (!hdr) return NETDEV_TX_DROP;
+
     uint16_t desc_index = tx_free_head;
     tx_free_head = tx_desc[desc_index].next;
-    if (netpkt_headroom(packet) < header_size) {
-        tx_desc[desc_index].next = tx_free_head;
-        tx_free_head = desc_index;
-        return NETDEV_TX_DROP;
-    }
-
-    void* hdr = netpkt_push(packet, header_size);
-    if (!hdr) {
-        tx_desc[desc_index].next = tx_free_head;
-        tx_free_head = desc_index;
-        return NETDEV_TX_DROP;
-    }
     memset(hdr, 0, (size_t)header_size);
 
     tx_pending[desc_index] = packet;
@@ -450,35 +495,41 @@ bool VirtioNetDriver::sync_multicast(const uint8_t* macs, uint32_t count) {
     if (!ctrl_vq) return true;
     if (!ctrl_rx) return true;
     if (!macs && count) return false;
+    bool allmulti = count > 64;
 
-    bool ok = true;
+    uint32_t payload_len = allmulti ? 0 : 8 + count * 6;
+    kprintfv("[virtio-net] sync mcast vq=%u rx=%u c=%u",(unsigned)ctrl_vq, (unsigned)ctrl_rx, (unsigned)count);
 
     uint8_t v0 = 0;
     uint8_t v1 = 1;
 
-    ok = ok && virtio_net_ctrl_send(&vnp_net_dev, VIRTIO_NET_CTRL_RX, VIRTIO_NET_CTRL_RX_PROMISC, &v0, 1);
-    ok = ok && virtio_net_ctrl_send(&vnp_net_dev, VIRTIO_NET_CTRL_RX, VIRTIO_NET_CTRL_RX_ALLMULTI, &v0, 1);
-
-    if (vnp_net_dev.negotiated_features & (1ULL << VIRTIO_NET_F_CTRL_RX_EXTRA)) {
-        if (count == 0) ok = ok && virtio_net_ctrl_send(&vnp_net_dev, VIRTIO_NET_CTRL_RX, VIRTIO_NET_CTRL_RX_NOMULTI, &v1, 1);
-        else ok = ok && virtio_net_ctrl_send(&vnp_net_dev, VIRTIO_NET_CTRL_RX, VIRTIO_NET_CTRL_RX_NOMULTI, &v0, 1);
+    irq_flags_t irq = irq_save_disable();//TODO replace every irq with lock/atomic
+    bool ok = true;
+    if (!ctrl_configured) {
+        ok = virtio_net_ctrl_send(&vnp_net_dev, VIRTIO_NET_CTRL_RX, VIRTIO_NET_CTRL_RX_PROMISC, &v0, 1);
+        if (ok) ok = virtio_net_ctrl_send(&vnp_net_dev, VIRTIO_NET_CTRL_RX, VIRTIO_NET_CTRL_RX_ALLMULTI, &v0, 1);
+        if (ok && (vnp_net_dev.negotiated_features & (1ULL << VIRTIO_NET_F_CTRL_RX_EXTRA))) ok = virtio_net_ctrl_send(&vnp_net_dev, VIRTIO_NET_CTRL_RX, VIRTIO_NET_CTRL_RX_NOMULTI, &v0, 1);
+        if (ok) ctrl_configured = true;
+    } 
+    if (ok) {
+        if (allmulti) {
+            if (!ctrl_allmulti) {
+                ok = virtio_net_ctrl_send(&vnp_net_dev, VIRTIO_NET_CTRL_RX, VIRTIO_NET_CTRL_RX_ALLMULTI, &v1, 1);
+                if (ok) ctrl_allmulti = true;
+            }
+        } else {
+            mcast_payload.unicast_count = 0;
+            mcast_payload.multicast_count = count;
+            if (count) memcpy(mcast_payload.macs, macs, count * 6);
+            ok = virtio_net_ctrl_send(&vnp_net_dev, VIRTIO_NET_CTRL_MAC, VIRTIO_NET_CTRL_MAC_TABLE_SET, &mcast_payload, payload_len);
+            if (ok && ctrl_allmulti) {
+                ok = virtio_net_ctrl_send(&vnp_net_dev, VIRTIO_NET_CTRL_RX, VIRTIO_NET_CTRL_RX_ALLMULTI, &v0, 1);
+                if (ok) ctrl_allmulti = false;
+            }
+        }
     }
 
-    uint32_t payload_len = 8u + count * 6u;
-    uint8_t* payload = (uint8_t*)kalloc(vnp_net_dev.memory_page, payload_len, ALIGN_16B, MEM_PRIV_KERNEL);
-    if (!payload) {
-        return false;
-    }
-    kprintfv("[virtio-net] sync_multicast ctrl_vq=%u ctrl_rx=%u count=%u",(unsigned)ctrl_vq, (unsigned)ctrl_rx, (unsigned)count);
-
-    uint32_t uc = 0;
-    memcpy(payload + 0, &uc, 4);
-    memcpy(payload + 4, &count, 4);
-    for (uint32_t i = 0; i < count; ++i) memcpy(payload + 8u + i * 6u, macs + i * 6u, 6);
-
-    ok = ok && virtio_net_ctrl_send(&vnp_net_dev, VIRTIO_NET_CTRL_MAC, VIRTIO_NET_CTRL_MAC_TABLE_SET, payload, payload_len);
-
-    kfree(payload, payload_len);
+    irq_restore(irq);
     return ok;
 }
 

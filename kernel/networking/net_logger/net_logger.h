@@ -36,7 +36,6 @@ typedef struct netlog_socket_event_t {
     netlog_action_t action;
 
     int64_t i0;
-    int64_t i1;
     uint32_t u0;
     uint32_t u1;
 
@@ -49,7 +48,6 @@ typedef struct netlog_socket_event_t {
     net_l4_endpoint remote_ep;
 
     const char* s0;
-    const char* s1;
 } netlog_socket_event_t;
 
 void netlog_socket_event(const SocketOptions*extra, const netlog_socket_event_t* e);

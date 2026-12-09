@@ -197,7 +197,7 @@ void ipv6_rt_onlink_clear(uint8_t ifindex) {
 
 static bool v6_l3_ok_for_tx(l3_ipv6_interface_t* v6, int dst_is_ll, int dst_is_loop) {
     if (!ipv6_l3_is_ready(v6)) return false;
-    if (v6->is_localhost && !dst_is_loop) return false;
+    if (v6->is_localhost != (bool)dst_is_loop) return false;
 
     int src_is_ll = ipv6_is_linklocal(v6->ip) ? 1 : 0;
     if (src_is_ll != dst_is_ll) return false;
@@ -207,7 +207,7 @@ static bool v6_l3_ok_for_tx(l3_ipv6_interface_t* v6, int dst_is_ll, int dst_is_l
 bool ipv6_tx_plan_valid(const ipv6_tx_plan_t* plan) {
     if (!plan || !plan->l3_id) return false;
 
-    l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(plan->l3_id);
+    l3_ipv6_interface_t* v6 = l3_v6(plan->l3_id);
     if (!ipv6_l3_is_ready(v6)) return false;
     if (v6->epoch != plan->l3_epoch) return false;
     return ipv6_cmp(v6->ip, plan->src_ip) == 0;
@@ -215,7 +215,7 @@ bool ipv6_tx_plan_valid(const ipv6_tx_plan_t* plan) {
 
 bool ipv6_tx_plan_onlink(const ipv6_tx_plan_t* plan, const uint8_t dst[16]) {
     if (!dst || !ipv6_tx_plan_valid(plan)) return false;
-    l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(plan->l3_id); 
+    l3_ipv6_interface_t* v6 = l3_v6(plan->l3_id);
     if (ipv6_is_loopback(dst)) return v6->is_localhost;
     if (ipv6_is_linklocal(dst) || ipv6_is_linkscope_mcast(dst) || ipv6_is_multicast(dst)) return true;
     if (!(v6->ra_has && (v6->cfg & IPV6_CFG_SLAAC)) && v6->prefix_len && ipv6_prefix_matches(v6->ip, dst, v6->prefix_len)) return true;
@@ -233,10 +233,12 @@ bool ipv6_build_tx_plan(const uint8_t dst[16], const ip_tx_opts_t* hint, ipv6_tx
 
     int dst_is_ll = (ipv6_is_linklocal(dst) || ipv6_is_linkscope_mcast(dst)) ? 1 : 0;
     int dst_is_loop = ipv6_is_loopback(dst) ? 1 : 0;
+    bool multicast = ipv6_is_multicast(dst);
 
     if (hint && hint->scope == IP_TX_BOUND_L3) {
         l3_id_t id = hint->target.l3_id;
-        l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(id);
+        l3_ipv6_interface_t* v6 = l3_v6(id);
+        if (multicast && v6 && v6->is_localhost) dst_is_loop = true;
         if (!v6_l3_ok_for_tx(v6, dst_is_ll, dst_is_loop)) return false;
         out->l3_id = id;
         out->l3_epoch = v6->epoch;
@@ -249,6 +251,7 @@ bool ipv6_build_tx_plan(const uint8_t dst[16], const ip_tx_opts_t* hint, ipv6_tx
         l2_interface_t* l2 = l2_interface_find_by_index(hint->target.ifindex);
         if (!l2 || !l2->is_up) return false;
         ifindex = l2->ifindex;
+        if (multicast && l2->link_kind == NET_LINK_LOOPBACK) dst_is_loop = 1;
     }
 
     l3_id_t chosen = 0;
@@ -268,7 +271,7 @@ bool ipv6_build_tx_plan(const uint8_t dst[16], const ip_tx_opts_t* hint, ipv6_tx
         if (!chosen) return false;
     }
 
-    l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(chosen);
+    l3_ipv6_interface_t* v6 = l3_v6(chosen);
     if (!v6_l3_ok_for_tx(v6, dst_is_ll, dst_is_loop)) return false;
 
     out->l3_id = chosen;
@@ -374,7 +377,7 @@ bool ipv6_rt_lookup_in(const ipv6_rt_table_t* t, const uint8_t dst[16], uint8_t 
         ipv6_cpy(best_gw, entry->gateway);
     }
 
-    l3_ipv6_interface_t* owner = l3_ipv6_find_by_id(t->owner_l3_id);
+    l3_ipv6_interface_t* owner = l3_v6(t->owner_l3_id);
     l2_interface_t* l2 = owner ? owner->l2 : NULL;
     if (l2 && !ipv6_is_unspecified(dst) && !ipv6_is_loopback(dst) && !ipv6_is_linklocal(dst) && !ipv6_is_multicast(dst)) {
         int pl = -1;
@@ -412,7 +415,7 @@ bool ipv6_rt_lookup_in(const ipv6_rt_table_t* t, const uint8_t dst[16], uint8_t 
 }
 
 bool ipv6_next_hop_for_l3(l3_id_t l3_id, const uint8_t dst[16], uint8_t next_hop[16]) {
-    l3_ipv6_interface_t* src_v6 = l3_ipv6_find_by_id(l3_id);
+    l3_ipv6_interface_t* src_v6 = l3_v6(l3_id);
     if (!ipv6_l3_is_ready(src_v6)) return false;
     ipv6_rt_table_t* rt = (ipv6_rt_table_t*)src_v6->routing_table;
 
@@ -458,7 +461,7 @@ bool ipv6_next_hop_for_l3(l3_id_t l3_id, const uint8_t dst[16], uint8_t next_hop
 }
 
 bool ipv6_redirect_update(l3_id_t l3_id, const uint8_t router[16], const uint8_t dst[16], const uint8_t target[16]) {
-    l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(l3_id);
+    l3_ipv6_interface_t* v6 = l3_v6(l3_id);
     if (!ipv6_l3_is_ready(v6) || !v6->routing_table || !router || !dst || !target) return false;
 
     uint8_t current_next_hop[16];
@@ -505,7 +508,7 @@ bool ipv6_redirect_is_router(uint8_t ifindex, const uint8_t target[16]) {
             checked_expiry = true;
         }
 
-        l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(e->l3_id);
+        l3_ipv6_interface_t* v6 = l3_v6(e->l3_id);
         if (!ipv6_l3_is_ready(v6) || !v6->routing_table || v6->l2->ifindex != ifindex ||
             e->l3_epoch != v6->epoch || e->route_epoch != ipv6_rt_epoch((const ipv6_rt_table_t*)v6->routing_table)) {
             memset(e, 0, sizeof(*e));
@@ -561,7 +564,7 @@ void ipv6_rt_sync_basics(ipv6_rt_table_t* t, const uint8_t ip[16], uint8_t plen,
     if (ip && plen && !ipv6_is_unspecified(ip) && !ipv6_is_placeholder_gua(ip)) {
         uint8_t net[16];
         ipv6_prefix_network(ip, plen, net);
-        l3_ipv6_interface_t* owner = l3_ipv6_find_by_id(t->owner_l3_id);
+        l3_ipv6_interface_t* owner = l3_v6(t->owner_l3_id);
         if (owner && owner->ra_has && (owner->cfg & IPV6_CFG_SLAAC)) ipv6_rt_del_in(t, net, plen);
         else ipv6_rt_add_in(t, net, plen, (const uint8_t[16]) {0}, base_metric);
     }
@@ -575,6 +578,7 @@ bool ipv6_rt_pick_best_l3(const uint8_t dst[16], uint8_t ifindex, l3_id_t* out_l
     l3_id_t best_l3 = 0;
     int dst_is_ll = (ipv6_is_linklocal(dst) || ipv6_is_linkscope_mcast(dst)) ? 1 : 0;
     int dst_is_loop = ipv6_is_loopback(dst) ? 1 : 0;
+    bool multicast = ipv6_is_multicast(dst);
     uint8_t first = ifindex ? ifindex : 1;
     uint8_t last = ifindex ? ifindex : MAX_L2_INTERFACES;
 
@@ -584,7 +588,7 @@ bool ipv6_rt_pick_best_l3(const uint8_t dst[16], uint8_t ifindex, l3_id_t* out_l
 
         for (int slot = 0; slot < MAX_IPV6_PER_INTERFACE; slot++) {
             l3_ipv6_interface_t* x = l2->l3_v6[slot];
-            if (!v6_l3_ok_for_tx(x, dst_is_ll, dst_is_loop)) continue;
+            if (!v6_l3_ok_for_tx(x, dst_is_ll, dst_is_loop || (ifindex && multicast && l2->link_kind == NET_LINK_LOOPBACK))) continue;
 
             int pl_conn = -1;
             if (!(x->ra_has && (x->cfg & IPV6_CFG_SLAAC)) && x->prefix_len) {
@@ -623,7 +627,7 @@ bool ipv6_rt_pick_best_l3(const uint8_t dst[16], uint8_t ifindex, l3_id_t* out_l
         }
     }
 
-    if (best_pl < 0) return false;
+    if (!best_l3 || (best_pl < 0 && !multicast)) return false;
     if (out_l3) *out_l3 = best_l3;
     return true;
 }

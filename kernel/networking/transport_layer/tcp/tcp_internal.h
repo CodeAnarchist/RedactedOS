@@ -12,6 +12,7 @@
 #include "syscalls/syscalls.h"
 #include "tcp_utils.h"
 #include "tcp_limits.h"
+#include "exceptions/irq.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -20,16 +21,18 @@ extern "C" {
 #define TCP_DEFAULT_MSS 1460
 #define TCP_DEFAULT_PEER_MSS_IPV4 536
 #define TCP_DEFAULT_PEER_MSS_IPV6 1220
-#define TCP_MAX_MSS (NETPKT_MAX_ALLOC - sizeof(ipv4_hdr_t) - sizeof(tcp_hdr_t))
+#define TCP_MAX_MSS (UINT16_MAX - sizeof(ipv4_hdr_t) - sizeof(tcp_hdr_t))
 
 #define TCP_SEQ_LT(a,b) ((int32_t)((uint32_t)(a) - (uint32_t)(b)) < 0)
 #define TCP_SEQ_LEQ(a,b) ((int32_t)((uint32_t)(a) - (uint32_t)(b)) <= 0)
 #define TCP_SEQ_GT(a,b) ((int32_t)((uint32_t)(a) - (uint32_t)(b)) > 0)
 #define TCP_SEQ_GEQ(a,b) ((int32_t)((uint32_t)(a) - (uint32_t)(b)) >= 0)
+#define TCP_RX_POS(base, seq, cap) (((base) + (uint32_t)((seq) - (base))) % (cap))
 
 #define TCP_DELAYED_ACK_MS 40
 #define TCP_PERSIST_MIN_MS 500
 #define TCP_PERSIST_MAX_MS 60000
+#define TCP_ORPHAN_PERSIST_MS 120000
 #define TCP_NAGLE_FLUSH_THRESHOLD TCP_DEFAULT_MSS
 #define TCP_SWS_OVERRIDE_MS 200
 #define TCP_SACK_SCOREBOARD_MAX 32
@@ -60,15 +63,15 @@ typedef struct {
     uint8_t retransmit_cnt;
     uint8_t local_failures;
     uint8_t opts_len;
+    uint8_t first_sent_valid;
     uint8_t opts[40];
     uint32_t seq;
     uint32_t len;
-    netpkt_t *pkt;
     uint32_t payload_off;
     uint32_t timer_ms;
     uint32_t timeout_ms;
-    uint32_t first_sent_ms;
-    uint8_t first_sent_valid;
+    netpkt_t *pkt;
+    uint64_t first_sent_ms;
 } tcp_tx_seg_t;
 
 typedef struct {
@@ -90,6 +93,7 @@ typedef struct {
     socket_handle_t owner_handle;
     uint8_t retired;
     uint8_t active_open;
+    uint8_t orphaned;
     struct ksocket *listener;
 } tcp_flow_base_t;
 
@@ -157,8 +161,8 @@ typedef struct {
 } tcp_flow_tx_t;
 
 typedef struct {
+    uint64_t rcv_base;
     uint32_t rcv_nxt;
-    uint32_t rcv_base;
     uint32_t rcv_data_nxt;
     uintptr_t rcv_buf;
     uint32_t rcv_ooo_used;
@@ -183,26 +187,32 @@ typedef struct {
     uint32_t time_wait_ms;
     uint32_t fin_wait2_ms;
 
-    uint8_t persist_active;
     uint32_t persist_timer_ms;
     uint32_t persist_timeout_ms;
 
-    uint8_t delayed_ack_pending;
     uint32_t delayed_ack_timer_ms;
     uint32_t delayed_ack_bytes;
 
-    uint8_t keepalive_on;
     uint32_t keepalive_ms;
     uint32_t keepalive_idle_ms;
     uint32_t keepalive_interval_ms;
     uint32_t keepalive_probes;
     uint32_t keepalive_count;
     uint32_t user_timeout_ms;
-    uint32_t user_timeout_wait_ms;
+    uint32_t challenge_ack_last_ms;
+    uint8_t persist_active;
+    uint8_t delayed_ack_pending;
+    uint8_t keepalive_on;
+    uint8_t user_timeout_oldest_valid;
+    uint8_t user_timeout_zero_window;
     uint8_t quickack;
+    uint8_t orphan_zero_active;
+    uint64_t orphan_zero_since_ms;
 
     uint8_t challenge_ack_valid;
-    uint32_t challenge_ack_last_ms;
+    uint64_t keepalive_first_probe_ms;
+    uint64_t user_timeout_oldest_sent_ms;
+    uint64_t user_timeout_zero_since_ms;
 } tcp_flow_timer_t;
 
 typedef struct {
@@ -218,7 +228,40 @@ typedef struct tcp_flow {
     tcp_flow_rx_t rx;
     tcp_flow_timer_t timer;
     tcp_flow_ip_t ip;
+    struct tcp_flow *reopen;
 } tcp_flow_t;
+
+static inline void tcp_keepalive_reset(tcp_flow_t *flow) {
+    irq_flags_t irq = irq_save_disable();
+    flow->timer.keepalive_idle_ms = 0;
+    flow->timer.keepalive_probes = 0;
+    flow->timer.keepalive_first_probe_ms = 0;
+    irq_restore(irq);
+}
+
+static inline void tcp_uto_update_zero_window(tcp_flow_t *flow) { 
+    if (flow->tx.snd_wnd) flow->timer.orphan_zero_active = 0;
+    bool pending = flow->tx.nagle_len || flow->tx.fin_tx_pending;
+    if (flow->timer.user_timeout_zero_window && TCP_SEQ_GT(flow->tx.snd_nxt, flow->tx.snd_una)) pending = 1;
+    if (!flow->timer.user_timeout_ms || flow->tx.snd_wnd || !pending) flow->timer.user_timeout_zero_window = 0;
+    else if (!flow->timer.user_timeout_zero_window) {
+        flow->timer.user_timeout_zero_since_ms = get_time();
+        flow->timer.user_timeout_zero_window = 1;
+    }
+}
+
+static inline bool tcp_orphan_persist_expired(tcp_flow_t *flow, uint64_t now) {
+    if (!flow->base.orphaned || flow->timer.user_timeout_ms || flow->tx.snd_wnd ||
+        !(flow->tx.nagle_len || flow->tx.fin_tx_pending || TCP_SEQ_GT(flow->tx.snd_nxt, flow->tx.snd_una))) {
+        flow->timer.orphan_zero_active = 0;
+        return false;
+    }
+    if (!flow->timer.orphan_zero_active){
+        flow->timer.orphan_zero_active = 1;
+        flow->timer.orphan_zero_since_ms = now;
+    }
+    return (now - flow->timer.orphan_zero_since_ms >= TCP_ORPHAN_PERSIST_MS);
+}
 
 static inline void tcp_persist_start(tcp_flow_t *flow) {
     if (!flow) return;
@@ -245,11 +288,15 @@ static inline void tcp_persist_reset(tcp_flow_t *flow) {
 extern tcp_flow_t *tcp_flows[MAX_TCP_FLOWS];
 extern uint16_t tcp_active_flows[MAX_TCP_FLOWS];
 extern uint16_t tcp_active_count;
+extern uint16_t tcp_flow_count;
 
+uint32_t tcp_gen_isn(const tcp_flow_t *flow);
 void tcp_enter_time_wait(tcp_flow_t *flow);
+void tcp_free_rx_buffer(tcp_flow_t* flow);
 
 tcp_flow_t *tcp_alloc_flow(void);
-void tcp_free_flow(tcp_flow_t *flow);
+void tcp_free_flow(tcp_flow_t *flow, bool keep_rx);
+void tcp_listener_retire(struct ksocket* listener);
 bool tcp_active_insert_flow(tcp_flow_t *flow);
 tcp_flow_t *tcp_flow_from_ctx(tcp_data *flow_ctx);
 tcp_flow_t *tcp_flow_acquire_match(uint16_t local_port, ip_version_t ver, const void *local_ip, const void *remote_ip, uint16_t remote_port);

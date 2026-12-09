@@ -3,24 +3,56 @@
 #include "networking/link_layer/eth.h"
 #include "std/memory.h"
 #include "console/kio.h"
-#include "networking/interface_manager.h"
 #include "networking/internet_layer/ipv4_utils.h"
 #include "networking/internet_layer/ipv6_utils.h"
 #include "networking/netpkt.h"
 #include "networking/link_layer/link_utils.h"
 #include "networking/transport_layer/csocket_packet.h"
-#include "networking/drivers/loopback/loopback_driver.hpp"
+#include "networking/transport_layer/socket_core.h"
 #include "exceptions/irq.h"
+#include "exceptions/timer.h"
+#include "alloc/allocate.h"
+#include "alloc/allocator.hpp"
 
-#define TASK_RX_QUANTUM 32
-#define TASK_TX_QUANTUM 32
-#define TASK_RX_BATCH_LIMIT 256
-#define TASK_TX_BATCH_LIMIT 256
+#define TASK_QUANTUM 32
+#define TASK_BATCH_LIMIT 256
+#define TX_QUEUE_CAPACITY 1023
 
-NetworkDispatch::NetworkDispatch()
+inline const NetworkDispatch::NICCtx* NetworkDispatch::nic_for_l2(const l2_interface_t* l2) const {
+    if (!l2 || l2->nic_id >= nic_num) return nullptr;
+    const NICCtx* nic = &nics[l2->nic_id];
+    return nic->l2_ifindex == l2_physical_ifindex(l2) ? nic : nullptr;
+}
+
+static uint16_t nic_base_metric(NetDevKind kind, uint32_t speed, uint8_t duplex, uint16_t mtu) {
+    if (kind == NET_DEV_LOOPBACK) return 0;
+    uint16_t type_cost = 30;
+    if (kind == NET_DEV_ETH) type_cost = 20;
+    else if (kind == NET_DEV_WIFI) type_cost = 40;
+
+    uint16_t speed_cost = 40;
+    if (speed == 0xFFFFFFFFu) speed_cost = 10;
+    else if (speed >= 40000u) speed_cost = 0;
+    else if (speed >= 10000u) speed_cost = 2;
+    else if (speed >= 1000u) speed_cost = 5;
+    else if (speed >= 100u) speed_cost = 15;
+
+    uint16_t duplex_cost = 5;
+    if (duplex == 1) duplex_cost = 0;
+    else if (duplex == 0) duplex_cost = 20;
+
+    uint16_t mtu_cost = 100;
+    if (mtu >= 9000u) mtu_cost = 0;
+    else if (mtu >= 2000u) mtu_cost = 3;
+    else if (mtu >= 1500u) mtu_cost = 5;
+    else if (mtu >= 576u) mtu_cost = 15;
+
+    return (uint16_t)(type_cost + speed_cost + duplex_cost + mtu_cost);
+}
+
+NetworkDispatch::NetworkDispatch() : nic_num(0)
 {
-    nic_num = 0;
-    for (size_t i = 0; i < MAX_NIC; i++) nics[i] = nullptr;
+    cring_init(&loop_rx, loop_storage, N_ARR(loop_storage), sizeof(PacketEntry));
 }
 
 bool NetworkDispatch::init()
@@ -28,99 +60,139 @@ bool NetworkDispatch::init()
     if (net_bus_init() <= 0) return false;
     if (!register_all_from_bus()) return false;
 
-    l3_init_localhost_ipv4();
-    l3_init_localhost_ipv6();
     ifmgr_autoconfig_all_l2();
 
     dump_interfaces();
 
-    for (int ix = 1; ix <= (int)MAX_L2_INTERFACES; ++ix){
-        int nid = nic_for_ifindex((uint8_t)ix);
-        if (nid >= 0) {
-            l2_interface_t* l2 = l2_interface_find_by_index((uint8_t)ix);
-            kprintf("[net] ifindex=%i -> nic_id=%i (%s)", ix, nid, l2 ? l2->name : "(null)");
-        }
-    }
     return nic_num > 0;
 }
 
 bool NetworkDispatch::enqueue_packet(uint8_t ifindex, netpkt_t* pkt)
 {
-    int nic_id = nic_for_ifindex(ifindex);
-    if (nic_id < 0) return false;
-    if (!pkt || !netpkt_len(pkt)) return false;
-    if (!nics[nic_id]->drv) return false;
+    if (!pkt || netpkt_len(pkt) < sizeof(eth_hdr_t)) return false;
+    irq_flags_t irq = irq_save_disable();
+    l2_interface_t* l2 = l2_interface_find_by_index(ifindex);
+    void* slot = nullptr;
+    uint32_t flags = netpkt_flags(pkt);
+    if (!(flags & NETPKT_F_MULTICAST_LOOP) && l2_interface_is_operational(l2)) {
+        CRingBuffer* q = &loop_rx;
+        if (l2->link_kind != NET_LINK_LOOPBACK && !(flags & NETPKT_F_LOOPBACK)) q = nic_for_l2(l2) ? &nics[l2->nic_id].tx : nullptr;
+        if (q && q->buffer) slot = cring_push_slot(q);
+        if (slot) new (slot) PacketEntry{pkt, l2->generation, ifindex};
+    }
+    irq_restore(irq);
+    return slot != nullptr;
+}
 
-    irq_flags_t flags = irq_save_disable();
-    int pushed = nics[nic_id]->tx.push(pkt);
-    irq_restore(flags);
+void NetworkDispatch::update_links() {
+    for (size_t n = 0; n < nic_num; n++) {
+        NICCtx* nic = &nics[n];
+        if (!nic->tx.buffer) continue;
+        l2_interface_t* l2 = l2_interface_find_by_index(nic->l2_ifindex);
+        if (!l2 || l2->link_kind != NET_LINK_DIRECT) continue;
 
-    return pushed != 0;
+        bool up = nic->drv->get_carrier_up();
+        uint32_t speed = nic->drv->get_speed_mbps();
+        uint8_t duplex = nic->drv->get_duplex();
+        uint16_t mtu = nic->drv->get_mtu();
+        uint16_t metric = nic_base_metric(l2->dev_kind, speed, duplex, mtu);
+        nic->speed_mbps = speed;
+        nic->duplex_mode = duplex;
+        if (metric != nic->auto_metric) {
+            nic->auto_metric = metric;
+            l2_interface_set_metric(l2->ifindex, metric, 1);
+            for (uint8_t ix = 1; ix <= MAX_L2_INTERFACES; ix++) {
+                l2_interface_t* child = l2_interface_find_by_index(ix);
+                if (!child || child->link_kind != NET_LINK_VLAN || child->parent_ifindex != l2->ifindex) continue;
+                l2_interface_set_metric(ix, metric, 1);
+            }
+        }
+        l2_interface_update_link(l2->ifindex, up);
+    }
+
+    for (uint8_t ix = 1; ix <= MAX_L2_INTERFACES; ix++) {
+        l2_interface_t* l2 = l2_interface_find_by_index(ix);
+        if (l2 && l2->mcast_refresh) socket_core_mcast_refresh(ix);
+    }
 }
 
 int NetworkDispatch::net_task()
 {
     size_t first = 0;
+    uint64_t last_carrier_poll = timer_now_msec();
     for (;;) {
         bool did_work = false;
         uint16_t rx_done[MAX_NIC] = {};
-        uint16_t tx_done[MAX_NIC] = {};
+        uint16_t tx_done[MAX_NIC+1] = {};
         bool progress;
 
         do {
-            progress = false;
-            for (size_t step = 0; step < nic_num; step++) {
-                size_t n = (first + step) % nic_num;
-                NetDriver* driver = nics[n]->drv;
-                if (!driver) continue;
-
-                uint16_t rx_round = 0;
-                uint16_t tx_round = 0;
-                while (rx_done[n] < TASK_RX_BATCH_LIMIT && rx_round < TASK_RX_QUANTUM) {
-                    netpkt_t* pkt = driver->handle_receive_packet();
-                    if (!pkt) break;
-                    if (!netpkt_len(pkt)) {
-                        netpkt_unref(pkt);
-                        break;
-                    }
-
-                    socket_packet_input(nics[n]->l2_ifindex, pkt);
-                    if (netpkt_len(pkt) >= sizeof(eth_hdr_t)) eth_input(nics[n]->l2_ifindex, pkt);
-                    netpkt_unref(pkt);
-                    rx_done[n]++;
-                    rx_round++;
-                }
-                driver->complete_rx_batch();
-                driver->handle_sent_packet();
-                while (tx_done[n] < TASK_TX_BATCH_LIMIT && tx_round < TASK_TX_QUANTUM) {
-                    irq_flags_t flags = irq_save_disable();
-                    if (nics[n]->tx.is_empty()) {
-                        irq_restore(flags);
-                        break;
-                    }
-                    netpkt_t* pkt = nics[n]->tx.peek();
-                    irq_restore(flags);
-
-                    netdev_tx_result_t txr = driver->send_packet(pkt);
-                    if (txr == NETDEV_TX_BUSY) break;
-
-                    flags = irq_save_disable();
-                    netpkt_t* popped = nullptr;
-                    nics[n]->tx.pop(popped);
-                    irq_restore(flags);
-
-                    if (txr == NETDEV_TX_DROP && popped) netpkt_unref(popped);
-                    tx_done[n]++;
-                    tx_round++;
-                }
-                driver->complete_tx_batch();
-                if (rx_round || tx_round) {
-                    progress = true;
-                    did_work = true;
-                }
+            uint64_t now = timer_now_msec();
+            if (now - last_carrier_poll >= 250) { //TODO nic event
+                last_carrier_poll = now;
+                update_links();
             }
+            progress = false;
+            for (size_t step = 0; step <= nic_num; step++) {
+                size_t n = step ? first + step - 1 : MAX_NIC;
+                if (step && n >= nic_num) n -= nic_num;
+                NICCtx* nic = step ? &nics[n] : nullptr;
+                if (nic && !nic->tx.buffer) continue;
+                CRingBuffer* q = nic ? &nic->tx : &loop_rx;
+                NetDriver* driver = nic ? nic->drv : nullptr;
+
+                if (driver) {
+                    for (uint16_t round = 0; round < TASK_QUANTUM && rx_done[n] < TASK_BATCH_LIMIT; round++, rx_done[n]++) {
+                        netpkt_t* pkt = driver->handle_receive_packet();
+                        if (!pkt) break;
+                        if (netpkt_len(pkt) >= sizeof(eth_hdr_t)) {
+                            socket_packet_input(nic->l2_ifindex, pkt);
+                            eth_input(nic->l2_ifindex, pkt);
+                        }
+                        netpkt_unref(pkt);
+                        progress = true;
+                    }
+                    driver->complete_rx_batch();
+                    driver->handle_sent_packet();
+                }
+
+                for (uint16_t round = 0; round < TASK_QUANTUM && tx_done[n] < TASK_BATCH_LIMIT; round++, tx_done[n]++) {
+                    irq_flags_t irq = irq_save_disable(); //TODO lock
+                    PacketEntry* e = (PacketEntry*)cring_front(q);
+                    if (!e) {
+                        irq_restore(irq);
+                        break;
+                    }
+
+                    netpkt_t* pkt = e->pkt;
+                    l2_interface_t* l2 = l2_interface_find_by_index(e->ifindex);
+                    bool valid = l2_interface_is_operational(l2) && l2->generation == e->generation;
+                    netdev_tx_result_t rc = valid && driver ? driver->send_packet(pkt) : NETDEV_TX_DROP;
+                    if (rc == NETDEV_TX_BUSY) {
+                        irq_restore(irq);
+                        break;
+                    }
+                    cring_drop(q);
+                    if (valid && !driver) {
+                        uint8_t ifindex = l2->ifindex;
+                        uint8_t physical = l2_physical_ifindex(l2);
+                        bool loopback = l2->link_kind == NET_LINK_LOOPBACK;
+                        if (loopback) irq_restore(irq);
+                        netpkt_set_flags(pkt, NETPKT_F_LOOPBACK);
+                        if (loopback) socket_packet_input(ifindex, pkt);
+                        eth_input(physical, pkt);
+                        if (!loopback) irq_restore(irq);
+                    } else irq_restore(irq);
+
+                    if (rc != NETDEV_TX_OK) netpkt_unref(pkt);
+                    progress = true;
+                }
+                if (driver) driver->complete_tx_batch();
+            }
+            did_work |= progress;
         } while (progress);
-        if (nic_num) first = (first + 1) % nic_num;
+        first++;
+        if (first >= nic_num) first = 0;
 
         if (!did_work) msleep(1);//TODO: manage it with an event
     }
@@ -132,171 +204,108 @@ const char* NetworkDispatch::ifname(uint8_t ifindex) const
     return l2 ? l2->name : nullptr;
 }
 
-const char* NetworkDispatch::hw_ifname(uint8_t ifindex) const
-{
-    int nic_id = nic_for_ifindex(ifindex);
-    return nic_id < 0 ? nullptr : nics[nic_id]->hwname_str;
-}
-
 const uint8_t* NetworkDispatch::mac(uint8_t ifindex) const
 {
-    int nic_id = nic_for_ifindex(ifindex);
-    return nic_id < 0 ? nullptr : nics[nic_id]->mac_addr;
+    const NICCtx* nic = nic_for_l2(l2_interface_find_by_index(ifindex));
+    return nic ? nic->mac_addr : 0;
 }
 
 uint16_t NetworkDispatch::device_mtu(uint8_t ifindex) const
 {
-    int nic_id = nic_for_ifindex(ifindex);
-    return nic_id < 0 || !nics[nic_id]->drv ? 0 : nics[nic_id]->drv->get_mtu();
+    const NICCtx* nic = nic_for_l2(l2_interface_find_by_index(ifindex));
+    return nic ? nic->drv->get_mtu() : 0;
 }
 
 uint16_t NetworkDispatch::header_size(uint8_t ifindex) const 
 {
-    int nic_id = nic_for_ifindex(ifindex);
-    return nic_id < 0 ? 0 : nics[nic_id]->hdr_sz;
+    const NICCtx* nic = nic_for_l2(l2_interface_find_by_index(ifindex));
+    return nic ? nic->hdr_sz : 0;
 }
 
 NetDriver* NetworkDispatch::driver_at(uint8_t ifindex) const
 {
-    int nic_id = nic_for_ifindex(ifindex);
-    return nic_id < 0 ? nullptr : nics[nic_id]->drv;
-}
-
-uint32_t NetworkDispatch::speed(uint8_t ifindex) const
-{
-    int nic_id = nic_for_ifindex(ifindex);
-    return nic_id < 0 ? 0xFFFFFFFFu : nics[nic_id]->speed_mbps;
-}
-
-uint8_t NetworkDispatch::duplex(uint8_t ifindex) const
-{
-    int nic_id = nic_for_ifindex(ifindex);
-    return nic_id < 0 ? 0xFFu : nics[nic_id]->duplex_mode;
+    const NICCtx* nic = nic_for_l2(l2_interface_find_by_index(ifindex));
+    return nic ? nic->drv : nullptr;
 }
 
 bool NetworkDispatch::register_all_from_bus() {
     int n = net_bus_count();
-    if (n <= 0) return false;
+    uint8_t lo_ifindex = 0;
 
-    for (int i = 0; i < n && nic_num < MAX_NIC; ++i) {
+    for (int i = 0; i < n && nic_num < MAX_NIC; i++) {
         NetDriver* drv = net_bus_driver(i);
         const char* name = net_bus_ifname(i);
-        const char* hw = net_bus_hw_ifname(i);
-        uint16_t m = net_bus_get_mtu(i);
-        uint16_t hs = net_bus_get_header_size(i);
-        uint32_t sp = net_bus_get_speed_mbps(i);
-        uint8_t dp = net_bus_get_duplex(i);
-        NetDevKind kd = net_bus_get_kind(i);
-        uint8_t macbuf[6]; net_bus_get_mac(i, macbuf);
-
         if (!name) continue;
+        NetDevKind kd = net_bus_get_kind(i);
 
-        bool owns_driver = false;
-        if (!drv) {
-            if (kd != NET_DEV_LOOPBACK) continue;
-			LoopbackDriver* lo_drv = new LoopbackDriver();
-			if (!lo_drv) continue;
-			if (!lo_drv->init_at(0, 0)) {
-                delete lo_drv;
-                continue;
-            }
-			drv = lo_drv;
-            owns_driver = true;
-            if (!hs) hs = 0;
-            if (!m) m = 65535;
-        }
-
-        uint16_t type_cost = 30;
-        if (kd == NET_DEV_LOOPBACK) type_cost = 0;
-        else if (kd == NET_DEV_ETH) type_cost = 20;
-        else if (kd == NET_DEV_WIFI) type_cost = 40;
-
-        uint16_t speed_cost = 40;
-        if (sp == 0xFFFFFFFFu) speed_cost = 10;
-        else if (sp >= 40000u) speed_cost = 0;
-        else if (sp >= 10000u) speed_cost = 2;
-        else if (sp >= 1000u) speed_cost = 5;
-        else if (sp >= 100u) speed_cost = 15;
-
-        uint16_t duplex_cost = 5;
-        if (dp == 1) duplex_cost = 0;
-        else if (dp == 0) duplex_cost = 20;
-
-        uint16_t mtu_cost = 100;
-        if (m >= 9000u) mtu_cost = 0;
-        else if (m >= 2000u) mtu_cost = 3;
-        else if (m >= 1500u) mtu_cost = 5;
-        else if (m >= 576u) mtu_cost = 15;
-
-        uint16_t base_metric = 0;
-        if (kd != NET_DEV_LOOPBACK) base_metric = (uint16_t)(type_cost + speed_cost + duplex_cost + mtu_cost);
-
-        NICCtx* c = new NICCtx();
-        if (!c) {
-            if (owns_driver) delete drv;
-            continue;
+        NICCtx* c = &nics[nic_num];
+        if (kd == NET_DEV_LOOPBACK) {
+            if (lo_ifindex) continue;
+            if (!drv) drv = &loopback_driver;
+        } else {
+            if (!drv) continue;
+            void* storage = zalloc(TX_QUEUE_CAPACITY * sizeof(PacketEntry));
+            if (!storage) continue;
+            cring_init(&c->tx, storage, TX_QUEUE_CAPACITY, sizeof(PacketEntry));
         }
         c->drv = drv;
 
-        strncpy(c->hwname_str, hw, (int)sizeof(c->hwname_str));
-        mac_copy(c->mac_addr, macbuf);
-        c->hdr_sz = hs;
-        c->speed_mbps = sp;
-        c->duplex_mode = dp;
+        strncpy(c->hwname_str, net_bus_hw_ifname(i), sizeof(c->hwname_str) - 1);
+        c->hwname_str[sizeof(c->hwname_str) - 1] = 0;
+        net_bus_get_mac(i, c->mac_addr);
+        c->hdr_sz = net_bus_get_header_size(i);
+        c->speed_mbps = net_bus_get_speed_mbps(i);
+        c->duplex_mode = net_bus_get_duplex(i);
+        c->auto_metric = nic_base_metric(kd, c->speed_mbps, c->duplex_mode, net_bus_get_mtu(i));
 
-        uint8_t ix = l2_interface_create(name, (uint8_t)nic_num, base_metric, kd);
-        if (!ix) {
-            delete c;
-            if (owns_driver) delete drv;
-            continue;
+        uint8_t ix = l2_interface_create(name, (uint8_t)nic_num, c->auto_metric, kd);
+        if (ix) {
+            c->l2_ifindex = ix;
+            if (kd == NET_DEV_LOOPBACK) lo_ifindex = ix;
+            else l2_interface_update_link(ix, drv->get_carrier_up());
+            nic_num++;
+            if (l2_interface_set_up(ix, true)) continue;
+            if (!l2_interface_destroy(ix)) continue;
+            nic_num--;
+            if (kd == NET_DEV_LOOPBACK) lo_ifindex = 0;
         }
-
-        c->l2_ifindex = ix;
-        nics[nic_num] = c;
-        nic_num += 1;
-        (void)l2_interface_set_up(ix, true);
+        if (c->tx.buffer) release(c->tx.buffer);
+        *c = {};
     }
+    if (lo_ifindex) l3_init_localhost(lo_ifindex);
     return nic_num > 0;
-}
-
-int NetworkDispatch::nic_for_ifindex(uint8_t ifindex) const {
-    l2_interface_t *l2 = l2_interface_find_by_index(ifindex);
-    if (!l2 || l2->nic_id >= nic_num) return -1;
-    uint8_t physical = l2_physical_ifindex(l2);
-    if (!nics[l2->nic_id] || nics[l2->nic_id]->l2_ifindex != physical) return -1;
-    return (int)l2->nic_id;
 }
 
 void NetworkDispatch::dump_interfaces()
 {
     kprintf("[net]interface dump start");
 
-    for (uint8_t ifx = 1; ifx <= (uint8_t)MAX_L2_INTERFACES; ++ifx){
+    for (uint8_t ifx = 1; ifx <= MAX_L2_INTERFACES; ifx++){
         l2_interface_t* l2 = l2_interface_find_by_index(ifx);
         if (!l2) continue;
 
-        int nid = nic_for_ifindex(ifx);
-        kprintf("int l2 %u: name=%s up=%u gen=%u dev=%u link=%u parent=%u vlan=%u mtu=%u ipv4_count=%u ipv6_count=%u arp=%x nd=%x mcast4=%u mcast6=%u",
-                (unsigned)ifx, l2->name, l2->is_up?1:0, (unsigned)l2->generation,
+        const NICCtx* nic = nic_for_l2(l2);
+        kprintf("int l2 %u: name=%s up=%u carrier=%u oper=%u gen=%u dev=%u link=%u parent=%u vlan=%u mtu=%u ipv4_count=%u ipv6_count=%u arp=%x nd=%x mcast4=%u mcast6=%u",
+                (unsigned)ifx, l2->name, l2->is_up?1:0, (unsigned)l2->carrier_up, (unsigned)l2_interface_is_operational(l2), (unsigned)l2->generation,
                 (unsigned)l2->dev_kind, (unsigned)l2->link_kind, (unsigned)l2->parent_ifindex,
-                (unsigned)l2->vlan_id, (unsigned)device_mtu(ifx),
+                (unsigned)l2->vlan_id, (unsigned)(nic ? nic->drv->get_mtu() : 0),
                 (unsigned)l2->ipv4_count, (unsigned)l2->ipv6_count,
                 (uint64_t)(uintptr_t)l2->arp_table, (uint64_t)(uintptr_t)l2->nd_table,
                 (unsigned)l2->ipv4_mcast_count, (unsigned)l2->ipv6_mcast_count);
 
-        if (nid >= 0){
+        if (nic){
             char macs[18];
-            mac_to_string(nics[nid]->mac_addr, macs);
+            mac_to_string(nic->mac_addr, macs);
 
             const char* dpx = "unknown";
-            if (nics[nid]->duplex_mode == 0) dpx = "half";
-            else if (nics[nid]->duplex_mode == 1) dpx = "full";
+            if (nic->duplex_mode == 0) dpx = "half";
+            else if (nic->duplex_mode == 1) dpx = "full";
 
             kprintf(" driver: nic_id=%u ifname=%s hw=%s hdr=%u mac=%s drv=%x spd=%u dup=%s",
-                    (unsigned)nid, l2->name,
-                    nics[nid]->hwname_str[0] ? nics[nid]->hwname_str : "(null)",
-                    (unsigned)nics[nid]->hdr_sz, macs, (uint64_t)(uintptr_t)nics[nid]->drv,
-                    (unsigned)nics[nid]->speed_mbps, dpx);
+                    (unsigned)l2->nic_id, l2->name,
+                    nic->hwname_str[0] ? nic->hwname_str : "(null)",
+                    (unsigned)nic->hdr_sz, macs, (uint64_t)(uintptr_t)nic->drv,
+                    (unsigned)nic->speed_mbps, dpx);
         } else {
             kprintf(" driver: none");
         }
@@ -334,7 +343,7 @@ void NetworkDispatch::dump_interfaces()
 
 
         kprintf(" int ipv6:");
-        for (int s = 0; s < (int)MAX_IPV6_PER_INTERFACE; ++s){
+        for (int s = 0; s < (int)MAX_IPV6_PER_INTERFACE; s++){
             l3_ipv6_interface_t* v6 = l2->l3_v6[s];
             if (!v6) continue;
 

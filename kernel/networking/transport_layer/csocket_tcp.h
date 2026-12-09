@@ -1,5 +1,4 @@
 #pragma once
-#include "types.h"
 #include "net/network_types.h"
 #include "socket_core.h"
 #include "net/socket_types.h"
@@ -8,10 +7,16 @@
 extern "C" {
 #endif
 
+#define SOCKET_TCP_SUPPORTED_OPTIONS (SOCK_OPT_KEEPALIVE | SOCK_OPT_SEND_TIMEOUT | SOCK_OPT_RECV_TIMEOUT | SOCK_OPT_BUF_SIZE | \
+    SOCK_OPT_DEBUG | SOCK_OPT_DONTFRAG | SOCK_OPT_TTL | SOCK_OPT_SEND_BUF_SIZE | SOCK_OPT_TCP_NO_DELAY | SOCK_OPT_NONBLOCK | \
+    SOCK_OPT_DONTROUTE | SOCK_OPT_BIND_NO_CARRIER | SOCK_OPT_REUSEADDR | SOCK_OPT_TCP_MAXSEG | SOCK_OPT_LINGER | SOCK_OPT_TCP_SACK | SOCK_OPT_TCP_DSACK |\
+    SOCK_OPT_TCP_KEEPIDLE | SOCK_OPT_TCP_KEEPINTVL | SOCK_OPT_TCP_KEEPCNT | SOCK_OPT_TCP_USER_TIMEOUT | SOCK_OPT_TCP_QUICKACK |\
+    SOCK_OPT_TCP_CORK | SOCK_OPT_TCP_SYNCNT)
+
 socket_impl_t socket_tcp_create(ksocket_t* owner, const SocketOptions* extra);
 int32_t socket_bind_tcp(socket_impl_t sh, const SockBindSpec* spec, uint16_t port);
 int32_t socket_listen_tcp(socket_impl_t sh, int32_t backlog);
-ksocket_t* socket_accept_tcp(socket_impl_t sh);
+socket_handle_t socket_accept_tcp(socket_impl_t sh);
 int32_t socket_connect_tcp(socket_impl_t sh, const net_l4_endpoint* dst);
 int64_t socket_send_tcp(socket_impl_t sh, const void* buf, uint64_t len);
 int64_t socket_recv_tcp(socket_impl_t sh, void* buf, uint64_t len);

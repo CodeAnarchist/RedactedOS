@@ -138,7 +138,13 @@ static HTTPResponseMsg http_client_receive_response(HTTPClient* cli, HTTPMethod 
                     return http_client_error_response(SOCK_ERR_PROTO);
                 }
 
-                if (need) {
+                if (need && have >= need) {
+                    memmove(buf.data, buf.data + body_start, need);
+                    buf.length = need;
+                    buf.data[need] = 0;
+                    resp.body = buf;
+                    buf = (string){0};
+                } else if (need) {
                     char* body_copy = (char*)zalloc(need);
                     if (!body_copy) {
                         http_response_free(&resp);
@@ -223,7 +229,7 @@ static int32_t http_client_connect_endpoint_origin(HTTPClient* cli, const net_l4
     if (!cli->sock) {
         SocketOptions connect_options = cli->tcp_opts;
         connect_options.flags &= ~SOCK_OPT_NONBLOCK;
-        cli->sock = create_socket(PROTO_TCP, &connect_options);
+        cli->sock = create_socket(SOCKET_KIND_TCP, PROTO_TCP, &connect_options);
     }
     if (!cli->sock) return SOCK_ERR_SYS;
     int32_t r = connect_socket(cli->sock, dst);

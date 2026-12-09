@@ -7,6 +7,8 @@
 extern "C" {
 #endif
 
+#define SOCKET_PACKET_SUPPORTED_OPTIONS (SOCK_OPT_RECV_TIMEOUT | SOCK_OPT_BUF_SIZE | SOCK_OPT_DEBUG | SOCK_OPT_FILTER | SOCK_OPT_NONBLOCK | SOCK_OPT_PACKET_TRUNK)
+
 socket_impl_t socket_packet_create(ksocket_t* owner, const SocketOptions* extra);
 void socket_destroy_packet(socket_impl_t sh);
 int32_t socket_close_packet(socket_impl_t sh);

@@ -61,7 +61,7 @@ int32_t http_server_bind(http_server_handle_t h, const SockBindSpec* spec, uint1
 
     HTTPServer* srv = (HTTPServer*)h;
     uint16_t p = port;
-    if (!srv->sock) srv->sock = create_socket(PROTO_TCP, &srv->tcp_opts);
+    if (!srv->sock) srv->sock = create_socket(SOCKET_KIND_TCP, PROTO_TCP, &srv->tcp_opts);
     if (!srv->sock) return SOCK_ERR_SYS;
     int32_t r = bind_socket(srv->sock, spec, p);
 
@@ -113,11 +113,8 @@ http_connection_handle_t http_server_accept(http_server_handle_t h) {
     }
 
     conn->client = child;
-    conn->carry_buf = (string){0};
-    conn->request_count = 0;
     conn->current_method = HTTP_METHOD_GET;
     conn->close_after_response = true;
-    conn->send_keep_alive_header = false;
 
     netlog_socket_event_t ev = {0};
     ev.comp = NETLOG_COMP_HTTP_SERVER;
@@ -327,7 +324,13 @@ HTTPRequestMsg http_server_recv_request(http_server_handle_t h, http_connection_
                 reject_status = HTTP_PAYLOAD_TOO_LARGE;
             }
 
-            if (!bad_request && need > 0) {
+            if (!bad_request && need && have == need) {
+                memmove(buf.data, buf.data + body_start, need);
+                buf.length = need;
+                buf.data[need] = 0;
+                req.body = buf;
+                buf = (string){0};
+            } else if (!bad_request && need) {
                 body_copy = (char*)zalloc(need);
                 if (!body_copy) {
                     bad_request = true;
@@ -406,10 +409,12 @@ HTTPRequestMsg http_server_recv_request(http_server_handle_t h, http_connection_
     netlog_socket_event(&srv->log_opts, &ev);
 
     if (consumed < buf.length && !conn->carry_buf.length) {
-        conn->carry_buf = (string){0};
         uint32_t extra = buf.length - consumed;
-        string_append_bytes(&conn->carry_buf, buf.data + consumed, extra);
-        if (conn->carry_buf.length != extra) conn->close_after_response = true;
+        memmove(buf.data, buf.data + consumed, extra);
+        buf.length = extra;
+        buf.data[extra] = 0;
+        conn->carry_buf = buf;
+        buf = (string){0};
     }
 
     string_free(buf);
@@ -457,45 +462,31 @@ int32_t http_server_send_response(http_server_handle_t h, http_connection_handle
     }
     string out = http_response_builder(&head);
     if (!out.data || !out.length) return SOCK_ERR_SYS;
-    uint32_t out_len = out.length + body_len;
-    int64_t sent = 0;
+    uint32_t head_len = out.length;
+    if (body_len > UINT32_MAX - head_len) { 
+        string_free(out);
+        return SOCK_ERR_INVAL;
+    }
+    uint32_t out_len = head_len + body_len;
     uint32_t start_ms = (uint32_t)get_time();
     HTTPSocketTimeoutState send_timeout = {start_ms, start_ms};
-    const uint8_t* first_ptr = (const uint8_t*)out.data;
-    uint32_t first_len = out.length;
-    uint32_t first_body_len = 0;
     uint32_t body_off = 0;
-    uint8_t* combo = NULL;
-
-    if (body_len && out.length < 1460) {
-        first_body_len = body_len;
-        uint32_t room = 1460 - out.length;
-        if (first_body_len > room) first_body_len = room;
-
-        if (first_body_len) {
-            combo = (uint8_t*)zalloc(out.length + first_body_len);
-            if (combo) {
-                memcpy(combo, out.data, out.length);
-                memcpy(combo + out.length, (const void*)res->body.data, first_body_len);
-
-                first_ptr = combo;
-                first_len = out.length + first_body_len;
-            } else first_body_len = 0;
-        }
+    if (body_len && head_len < 1460) {
+        uint32_t n = 1460 - head_len;
+        if (n > body_len) n = body_len;
+        string_append_bytes(&out, res->body.data, n);
+        body_off = out.length - head_len;
     }
 
-    sent = http_socket_send_all(conn->client, first_ptr, first_len, 0, HTTP_SOCKET_WRITE_IDLE_TIMEOUT_MS, HTTP_SOCKET_WRITE_TOTAL_TIMEOUT_MS, &send_timeout);
+    int64_t sent = http_socket_send_all(conn->client, out.data, out.length, 0, HTTP_SOCKET_WRITE_IDLE_TIMEOUT_MS, HTTP_SOCKET_WRITE_TOTAL_TIMEOUT_MS, &send_timeout);
 
-    if (sent >= 0) body_off = first_body_len;
     if (sent >= 0 && body_len > body_off) {
-        const uint8_t* body = (const uint8_t*)res->body.data;
-        int64_t body_sent = http_socket_send_all(conn->client, body + body_off, body_len - body_off, 16384, HTTP_SOCKET_WRITE_IDLE_TIMEOUT_MS, HTTP_SOCKET_WRITE_TOTAL_TIMEOUT_MS, &send_timeout);
+        int64_t body_sent = http_socket_send_all(conn->client, res->body.data + body_off, body_len - body_off, 16384, HTTP_SOCKET_WRITE_IDLE_TIMEOUT_MS, HTTP_SOCKET_WRITE_TOTAL_TIMEOUT_MS, &send_timeout);
         if (body_sent < 0) sent = body_sent;
         else body_off += (uint32_t)body_sent;
     }
 
-    if (sent >= 0) sent = (int64_t)out.length + body_off;
-    if (combo) release(combo);
+    if (sent >= 0) sent = (int64_t)head_len + body_off;
 
     netlog_socket_event_t ev = {0};
     ev.comp = NETLOG_COMP_HTTP_SERVER;

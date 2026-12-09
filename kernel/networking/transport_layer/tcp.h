@@ -99,10 +99,9 @@ int64_t tcp_flow_read(tcp_data *flow_ctx, void *buf, uint64_t len);
 uint32_t tcp_flow_readable(tcp_data *flow_ctx);
 bool tcp_flow_recv_closed(tcp_data *flow_ctx);
 
-void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_addr, l3_id_t l3_id, netpkt_t* pkt);
+l4_input_result_t tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_addr, l3_id_t l3_id, netpkt_t* pkt);
 void tcp_pmtu_update(l3_id_t l3_id, ip_version_t ver, const void* remote_ip, uint16_t mtu);
-bool tcp_icmp_validate(l3_id_t l3_id, ip_version_t ver, const void* local_ip, const void* remote_ip, uint16_t local_port, uint16_t remote_port, uint32_t seq);
-void tcp_icmp_error(l3_id_t l3_id, ip_version_t ver, const void* local_ip, const void* remote_ip, uint16_t local_port, uint16_t remote_port, uint32_t seq, uint8_t type, uint8_t code);
+bool tcp_icmp_error(l3_id_t l3_id, ip_version_t ver, const void* local_ip, const void* remote_ip, uint16_t local_port, uint16_t remote_port, uint32_t seq, uint8_t type, uint8_t code);
 void tcp_l3_retire(l3_id_t l3_id, uint32_t l3_generation);
 void tcp_l3_mtu_reduce(l3_id_t l3_id, uint32_t l3_generation, uint16_t mtu);
 

@@ -65,9 +65,11 @@ typedef struct {
     uint16_t rrclass;
     uint32_t ttl_s;
     dns_section_t section;
-    uint8_t addr[16];
-    char target[DNS_WIRE_MAX_NAME];
-    char txt[DNS_WIRE_MAX_TXT];
+    union {
+        uint8_t addr[16];
+        char target[DNS_WIRE_MAX_NAME];
+        char txt[DNS_WIRE_MAX_TXT];
+    };
     uint16_t priority;
     uint16_t weight;
     uint16_t port;

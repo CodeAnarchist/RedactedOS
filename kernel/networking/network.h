@@ -14,7 +14,7 @@ extern "C" {
 #define MAX_PACKET_SIZE 0x1000
 
 
-bool network_init();
+bool network_init(system_module* mod);
 void network_handle_download_interrupt_nic(uint16_t nic_id);
 void network_handle_upload_interrupt_nic(uint16_t nic_id);
 int network_net_task_entry(int argc, char* argv[]);

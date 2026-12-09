@@ -10,6 +10,7 @@
 #include "networking/transport_layer/udp.h"
 #include "console/kio.h"
 #include "syscalls/syscalls.h"
+#include "exceptions/irq.h"
 #include "ipv4_utils.h"
 #include "net/network_types.h"
 #include "networking/link_layer/nic_types.h"
@@ -25,6 +26,7 @@ typedef struct {
     uint8_t used;
     uint8_t ifindex;
     uint8_t first_header_len;
+    uint32_t generation;
     uint16_t ident;
     uint8_t proto;
     uint32_t src;
@@ -51,6 +53,7 @@ bool ipv4_send_packet(uint32_t dst_ip, uint8_t proto, netpkt_t* pkt, const ip_tx
         return false;
     }
 
+    irq_flags_t irq = irq_save_disable(); //TODO lock
     uint8_t ifx = 0;
     uint32_t src_ip = 0;
     uint32_t nh = dst_ip;
@@ -60,12 +63,14 @@ bool ipv4_send_packet(uint32_t dst_ip, uint8_t proto, netpkt_t* pkt, const ip_tx
 
     if (limited) {
         if (!opts || opts->scope != IP_TX_BOUND_L3) {
+            irq_restore(irq);
             netpkt_unref(pkt);
             return false;
         }
 
-        src_v4 = l3_ipv4_find_by_id(opts->target.l3_id);
+        src_v4 = l3_v4(opts->target.l3_id);
         if (!ipv4_l3_is_active(src_v4)) {
+            irq_restore(irq);
             netpkt_unref(pkt);
             return false;
         }
@@ -76,12 +81,14 @@ bool ipv4_send_packet(uint32_t dst_ip, uint8_t proto, netpkt_t* pkt, const ip_tx
     } else {
         ipv4_tx_plan_t plan;
         if (!ipv4_build_tx_plan(dst_ip, opts, &plan)) {
+            irq_restore(irq);
             netpkt_unref(pkt);
             return false;
         }
 
-        src_v4 = l3_ipv4_find_by_id(plan.l3_id);
+        src_v4 = l3_v4(plan.l3_id);
         if (!ipv4_l3_is_ready(src_v4)) {
+            irq_restore(irq);
             netpkt_unref(pkt);
             return false;
         }
@@ -89,34 +96,31 @@ bool ipv4_send_packet(uint32_t dst_ip, uint8_t proto, netpkt_t* pkt, const ip_tx
         ifx = src_v4->l2->ifindex;
         src_ip = plan.src_ip;
 
-        uint32_t route_nh = 0;
-        bool have_nh = false;
+        if (!multicast) {
+            uint32_t route_nh = 0;
 
-        if (dontroute) {
-            if (!ipv4_tx_plan_onlink(&plan, dst_ip)) {
-                netpkt_unref(pkt);
-                return false;
+            if (dontroute) {
+                if (!ipv4_tx_plan_onlink(&plan, dst_ip)) {
+                    irq_restore(irq);
+                    netpkt_unref(pkt);
+                    return false;
+                }
+            } else if (src_v4->routing_table && ipv4_rt_lookup_in(src_v4->routing_table, dst_ip, &route_nh, NULL, NULL)) {
+                if (route_nh) nh = route_nh;
+            } else if (!src_v4->mask || ipv4_net(dst_ip, src_v4->mask) != ipv4_net(src_v4->ip, src_v4->mask)) {
+                if (!src_v4->gw) {
+                    irq_restore(irq);
+                    netpkt_unref(pkt);
+                    return false;
+                }
+                nh = src_v4->gw;
             }
-            nh = dst_ip;
-            have_nh = true;
         }
-
-        if (!have_nh && src_v4->routing_table && ipv4_rt_lookup_in(src_v4->routing_table, dst_ip, &route_nh, NULL, NULL)) {
-            nh = route_nh ? route_nh : dst_ip;
-            have_nh = true;
-        }
-        if (!have_nh && src_v4->mask && ipv4_net(dst_ip, src_v4->mask) == ipv4_net(src_v4->ip, src_v4->mask)) {
-            nh = dst_ip;
-            have_nh = true;
-        }
-        if (!have_nh && src_v4->gw) {
-            nh = src_v4->gw;
-            have_nh = true;
-        }
-        if (!have_nh) {
-            netpkt_unref(pkt);
-            return false;
-        }
+    }
+    if (opts && opts->l3_generation && opts->l3_generation != src_v4->generation) {
+        irq_restore(irq);
+        netpkt_unref(pkt);
+        return false;
     }
 
     l2_interface_t* l2 = src_v4->l2;
@@ -124,6 +128,7 @@ bool ipv4_send_packet(uint32_t dst_ip, uint8_t proto, netpkt_t* pkt, const ip_tx
     bool need_arp = false;
     bool is_dbcast = src_v4->mask && nh == dst_ip && ipv4_broadcast_calc(src_v4->ip, src_v4->mask) == dst_ip;
     if (proto == PROTO_TCP && (multicast || limited || is_dbcast)) {
+        irq_restore(irq);
         netpkt_unref(pkt);
         return false;
     }
@@ -138,39 +143,70 @@ bool ipv4_send_packet(uint32_t dst_ip, uint8_t proto, netpkt_t* pkt, const ip_tx
         uint16_t path_mtu = pmtu_get(src_v4->l3_id, src_v4->epoch, IP_VER4, &dst_ip);
         if (path_mtu && path_mtu < mtu) mtu = path_mtu;
     }
-    uint32_t hdr_len = IP_IHL_NOOPTS * 4;
+    uint32_t hdr_len = sizeof(ipv4_hdr_t);
     uint32_t total = hdr_len + seg_len;
 
     if (mtu < hdr_len + 8) {
+        irq_restore(irq);
         netpkt_unref(pkt);
         return false;
     }
 
-    if (total <= (uint32_t)mtu) {
-        void* hdrp = netpkt_push(pkt, hdr_len);
+    uint8_t packet_ttl = ttl ? ttl : IP_TTL_DEFAULT;
+    uint32_t output = 0;
+    if (multicast) {
+        packet_ttl = ttl ? ttl : 1;
+        if (opts && opts->has_multicast_hops) packet_ttl = opts->multicast_hops;
+        bool configured = opts && opts->has_multicast_loop;
+        bool enabled = configured && opts->multicast_loop;
+        if (enabled && (l2->link_kind != NET_LINK_LOOPBACK || !packet_ttl) && l2_ipv4_mcast_has(l2, dst_ip)) output = packet_ttl ? NETPKT_F_MULTICAST_LOOP : NETPKT_F_LOOPBACK;
+        else if (!packet_ttl || (configured && !enabled && l2->link_kind == NET_LINK_LOOPBACK)) {
+            irq_restore(irq);
+            netpkt_unref(pkt);
+            return true;
+        }
+    }
+
+    l3_id_t l3_id = src_v4->l3_id;
+    uint32_t epoch = src_v4->epoch;
+    uint32_t generation = l2->generation;
+    uint32_t headroom = sizeof(eth_hdr_t);
+    if (total > mtu && output != NETPKT_F_LOOPBACK && !dontfrag) {
+        headroom += network_get_header_size(ifx);
+        if (l2->link_kind == NET_LINK_VLAN) headroom += ETH_VLAN_TAG_LEN;
+    }
+    uint16_t ident = g_ip_ident++;
+    irq_restore(irq);
+
+    ipv4_hdr_t ip = {0};
+    ip.identification = bswap16(ident);
+    ip.version_ihl = (uint8_t)((IP_VER4 << 4) | IP_IHL_NOOPTS);
+    ip.ttl = packet_ttl;
+    ip.protocol = proto;
+    ip.src_ip = bswap32(src_ip);
+    ip.dst_ip = bswap32(dst_ip);
+
+    if (total <= mtu || output == NETPKT_F_LOOPBACK) {
+        void* hdrp = netpkt_push_header(pkt, hdr_len);
         if (!hdrp) {
             netpkt_unref(pkt);
             return false;
         }
 
-        ipv4_hdr_t ip;
-        ip.version_ihl = (uint8_t)((IP_VER4 << 4) | IP_IHL_NOOPTS);
-        ip.dscp_ecn = 0;
         ip.total_length = bswap16((uint16_t)total);
-        ip.identification = bswap16(g_ip_ident++);
-        uint16_t ff = 0;
-        if (dontfrag) ff |= 0x4000;
-        ip.flags_frag_offset = bswap16(ff);
-        ip.ttl = ttl ? ttl : IP_TTL_DEFAULT;
-        ip.protocol = proto;
-        ip.header_checksum = 0;
-        ip.src_ip = bswap32(src_ip);
-        ip.dst_ip = bswap32(dst_ip);
+        if (dontfrag) ip.flags_frag_offset = bswap16(0x4000);
         ip.header_checksum = bswap16(checksum16(&ip, hdr_len));
         memcpy(hdrp, &ip, sizeof(ip));
 
-        if (need_arp) return arp_send_or_queue_on(ifx, nh, pkt);
-        return eth_send_frame_on(ifx, ETHERTYPE_IPV4, dst_mac, pkt);
+        irq = irq_save_disable();
+        l3_ipv4_interface_t* current = l3_v4(l3_id);
+        bool ok = current && current->epoch == epoch && current->l2 == l2 && l2->generation == generation && ipv4_l3_is_active(current) && current->ip == src_ip;
+        netpkt_set_flags(pkt, output);
+        if (ok) ok = need_arp ? arp_send_or_queue_on(ifx, nh, pkt) : eth_send_frame_on(ifx, ETHERTYPE_IPV4, dst_mac, pkt);
+        else netpkt_unref(pkt);
+
+        irq_restore(irq);
+        return ok;
     }
 
     if (dontfrag) {
@@ -178,22 +214,7 @@ bool ipv4_send_packet(uint32_t dst_ip, uint8_t proto, netpkt_t* pkt, const ip_tx
         return false;
     }
 
-    uint32_t max_chunk = ((uint32_t)mtu - hdr_len) / 8 * 8;
-    if (!max_chunk) {
-        netpkt_unref(pkt);
-        return false;
-    }
-
-    uint16_t ident = g_ip_ident++;
-    ipv4_hdr_t ip;
-    ip.version_ihl = (uint8_t)((IP_VER4 << 4) | IP_IHL_NOOPTS);
-    ip.dscp_ecn = 0;
-    ip.identification = bswap16(ident);
-    ip.ttl = ttl ? ttl : IP_TTL_DEFAULT;
-    ip.protocol = proto;
-    ip.src_ip = bswap32(src_ip);
-    ip.dst_ip = bswap32(dst_ip);
-
+    uint32_t max_chunk = ALIGN_DOWN(mtu - hdr_len, 8);
     uint32_t off = 0;
     const uint8_t* data = (const uint8_t*)netpkt_data(pkt);
     bool ok = true;
@@ -201,10 +222,10 @@ bool ipv4_send_packet(uint32_t dst_ip, uint8_t proto, netpkt_t* pkt, const ip_tx
     while (off < seg_len) {
         uint32_t remain = seg_len - off;
         uint32_t chunk = remain > max_chunk ? max_chunk : remain;
-        uint8_t more = off + chunk < seg_len ? 1 : 0;
+        uint8_t more = off + chunk < seg_len;
         uint32_t frame_len = hdr_len + chunk;
 
-        netpkt_t* fpkt = netpkt_alloc(frame_len, sizeof(eth_hdr_t), 0);
+        netpkt_t* fpkt = netpkt_alloc(frame_len, headroom, 0);
         if (!fpkt) {
             ok = false;
             break;
@@ -218,7 +239,7 @@ bool ipv4_send_packet(uint32_t dst_ip, uint8_t proto, netpkt_t* pkt, const ip_tx
         }
 
         ip.total_length = bswap16((uint16_t)frame_len);
-        uint16_t ff = (uint16_t)((off / 8) & 0x1FFF);
+        uint16_t ff = off / 8;
         if (more) ff |= 0x2000;
         ip.flags_frag_offset = bswap16(ff);
         ip.header_checksum = 0;
@@ -227,157 +248,116 @@ bool ipv4_send_packet(uint32_t dst_ip, uint8_t proto, netpkt_t* pkt, const ip_tx
         memcpy(buf, &ip, sizeof(ip));
         memcpy((uint8_t*)buf + hdr_len, data + off, chunk);
 
-        if (need_arp) {
-            if (!arp_send_or_queue_on(ifx, nh, fpkt)) ok = false;
-        } else if (!eth_send_frame_on(ifx, ETHERTYPE_IPV4, dst_mac, fpkt)) ok = false;
+        irq = irq_save_disable();
+        l3_ipv4_interface_t* current = l3_v4(l3_id);
+        if (!current || current->epoch != epoch || current->l2 != l2 || l2->generation != generation || !ipv4_l3_is_active(current) || current->ip != src_ip) {
+            irq_restore(irq);
+            netpkt_unref(fpkt);
+            ok = false;
+            break;
+        }
+        ok = need_arp ? arp_send_or_queue_on(ifx, nh, fpkt) : eth_send_frame_on(ifx, ETHERTYPE_IPV4, dst_mac, fpkt);
+        irq_restore(irq);
+        if (!ok) break;
 
         off += chunk;
     }
 
+    if (output == NETPKT_F_MULTICAST_LOOP && ok && off == seg_len){
+        void* hdrp = netpkt_push_header(pkt, hdr_len);
+        if (hdrp) {
+            ip.total_length = bswap16((uint16_t)total);
+            ip.flags_frag_offset = 0;
+            ip.header_checksum = 0;
+            ip.header_checksum = bswap16(checksum16(&ip, hdr_len));
+            memcpy(hdrp, &ip, sizeof(ip));
+            irq = irq_save_disable();
+            l3_ipv4_interface_t* current = l3_v4(l3_id);
+            netpkt_set_flags(pkt, NETPKT_F_LOOPBACK);
+            if (current && current->epoch == epoch && current->l2 == l2 && l2->generation == generation && ipv4_l3_is_active(current) && current->ip == src_ip) eth_send_frame_on(ifx, ETHERTYPE_IPV4, dst_mac, pkt);
+            else netpkt_unref(pkt);
+            irq_restore(irq);
+            return true;
+        }
+    }
     netpkt_unref(pkt);
     return ok && off == seg_len;
 }
 
-static bool ipv4_deliver_transport(uint8_t proto, uint32_t src, uint32_t dst, l3_id_t l3_id, netpkt_t *l4pkt, bool include_shared, udp_input_result_t *udp_result, bool* checksum_done) {
-    if (proto == PROTO_TCP) {
-        tcp_input(IP_VER4, &src, &dst, l3_id, l4pkt);
-        return true;
-    }
-    if (proto == PROTO_UDP) {
-        udp_input_result_t result = udp_input(IP_VER4, &src, &dst, l3_id, l4pkt, include_shared, checksum_done);
-        if (udp_result) *udp_result = result;
-        return true;
-    }
-    return false;
-}
-
-static void ipv4_deliver_l4(uint8_t ifindex, netpkt_t* pkt, uint32_t l4_off, uint32_t l4_len, uint8_t proto, uint32_t src, uint32_t dst, const uint8_t *ip_header, uint8_t ip_header_len) {
+static l4_input_result_t ipv4_deliver_l4(uint8_t ifindex, netpkt_t* pkt, uint32_t l4_off, uint32_t l4_len, uint8_t proto, uint32_t src, uint32_t dst, const uint8_t *ip_header, uint8_t ip_header_len) {
+    if (proto != PROTO_TCP && proto != PROTO_UDP && proto != PROTO_ICMP && proto != PROTO_IGMP) return L4_INPUT_DROP;
     l2_interface_t* l2 = l2_interface_find_by_index(ifindex);
-    if (!l2) return;
+    if (!l2) return L4_INPUT_DROP;
+
+    bool multicast = ipv4_is_multicast(dst);
+    bool shared_dst = multicast || dst == IPV4_LIMITED_BROADCAST;
+    if (shared_dst && (proto == PROTO_TCP || (multicast && !l2_ipv4_mcast_has(l2, dst)))) return L4_INPUT_DROP;
 
     l3_ipv4_interface_t* cand[MAX_IPV4_PER_INTERFACE];
     int ccount = 0;
-    for (int s = 0; s < MAX_IPV4_PER_INTERFACE; ++s) {
+    int match_count = 0;
+    for (int s = 0; s < (int)N_ARR(l2->l3_v4); s++) {
         l3_ipv4_interface_t* v4 = l2->l3_v4[s];
         if (!ipv4_l3_is_active(v4)) continue;
         cand[ccount++] = v4;
+        if (!shared_dst && v4->ip && v4->ip == dst) match_count++;
     }
+    if (!ccount) return L4_INPUT_DROP;
 
-    if (ccount == 0) return;
     bool checksum_done = false;
-    if (ipv4_is_multicast(dst)) {
-        if (proto == PROTO_TCP) return;
-        bool joined = false;
-        for (int i = 0; i < (int)l2->ipv4_mcast_count; ++i) {
-            if (l2->ipv4_mcast[i] == dst) {
-                joined = true;
-                break;
-            }
-        }
-        if (!joined) return;
-        if (proto == PROTO_IGMP) {
-            netpkt_t* l4pkt = netpkt_view(pkt, l4_off, l4_len);
-            if (l4pkt) igmp_input(ifindex, src, dst, ip_header, ip_header_len, l4pkt);
-            return;
-        }
-
-        bool include_shared = true;
-        for (int i = 0; i < ccount; ++i) {
-            netpkt_t* l4pkt = netpkt_view(pkt, l4_off, l4_len);
-            if (!l4pkt) continue;
-            l3_id_t l3id = cand[i]->l3_id;
-            if (!ipv4_deliver_transport(proto, src, dst, l3id, l4pkt, include_shared, NULL, &checksum_done)) netpkt_unref(l4pkt);
-            include_shared = false;
-        }
-        return;
-    }
-
-    if (dst == IPV4_LIMITED_BROADCAST) {
-        if (proto == PROTO_TCP) return;
-        if (proto == PROTO_IGMP || proto == PROTO_ICMP) {
-            netpkt_t* l4pkt = netpkt_view(pkt, l4_off, l4_len);
-            if (l4pkt) {
-                if (proto == PROTO_IGMP) igmp_input(ifindex, src, dst, ip_header, ip_header_len, l4pkt);
-                else icmp_input(ifindex, l4pkt, src, dst);
-            }
-            return;
-        }
-        bool include_shared = true;
-        for (int i = 0; i < ccount; ++i) {
-            netpkt_t* l4pkt = netpkt_view(pkt, l4_off, l4_len);
-            if (!l4pkt) continue;
-            l3_id_t l3id = cand[i]->l3_id;
-            if (!ipv4_deliver_transport(proto, src, dst, l3id, l4pkt, include_shared, NULL, &checksum_done)) netpkt_unref(l4pkt);
-            include_shared = false;
-        }
-        return;
-    }
-
-    int match_count = 0;
-    l3_id_t match_l3id = 0;
-    for (int i = 0; i < ccount; ++i) {
-        if (cand[i]->ip && cand[i]->ip == dst) {
-            match_count++;
-            if (match_count == 1) match_l3id = cand[i]->l3_id;
-        }
-    }
-
-    if (match_count == 1) {
-        netpkt_t* l4pkt = netpkt_view(pkt, l4_off, l4_len);
-        if (!l4pkt) return;
-        if (proto == PROTO_ICMP) icmp_input(ifindex, l4pkt, src, dst);
-        else if (proto == PROTO_IGMP) igmp_input(ifindex, src, dst, ip_header, ip_header_len, l4pkt);
-        else {
-            udp_input_result_t result = UDP_INPUT_DROP;
-            if (!ipv4_deliver_transport(proto, src, dst, match_l3id, l4pkt, true, &result, &checksum_done)) netpkt_unref(l4pkt);
-            else if (proto == PROTO_UDP && result == UDP_INPUT_NO_LISTENER && ip_header) icmp_send_port_unreachable(match_l3id, src, ip_header, ip_header_len, pkt, l4_off, l4_len);
-        }
-        return;
-    }
-
-    if (match_count > 1) {
-        if (proto == PROTO_IGMP || proto == PROTO_ICMP) {
-            netpkt_t* l4pkt = netpkt_view(pkt, l4_off, l4_len);
-            if (l4pkt) {
-                if (proto == PROTO_IGMP) igmp_input(ifindex, src, dst, ip_header, ip_header_len, l4pkt);
-                else icmp_input(ifindex, l4pkt, src, dst);
-            }
-            return;
-        }
-        bool include_shared = true;
-        for (int i = 0; i < ccount; ++i) {
-            if (cand[i]->ip != dst) continue;
-
-            netpkt_t* l4pkt = netpkt_view(pkt, l4_off, l4_len);
-            if (!l4pkt) continue;
-            l3_id_t l3id = cand[i]->l3_id;
-            if (!ipv4_deliver_transport(proto, src, dst, l3id, l4pkt, include_shared, NULL, &checksum_done)) netpkt_unref(l4pkt);
-            include_shared = false;
-        }
-        return;
-    }
-
-    if (proto == PROTO_TCP) return;
     bool include_shared = true;
-    for (int i = 0; i < ccount; ++i) {
+    l4_input_result_t ret = L4_INPUT_DROP;
+    if (shared_dst || match_count) {
+        if (proto == PROTO_IGMP || proto == PROTO_ICMP) {
+            netpkt_t* l4pkt = netpkt_view(pkt, l4_off, l4_len);
+            if (l4pkt) {
+                if (proto == PROTO_IGMP) igmp_input(ifindex, src, dst, ip_header, ip_header_len, l4pkt);
+                else icmp_input(ifindex, l4pkt, src, dst);
+                return L4_INPUT_HANDLED;
+            }
+            return L4_INPUT_DROP;
+        }
+
+        for (int i = 0; i < ccount; i++) {
+            l3_ipv4_interface_t* v4 = cand[i];
+            if (!shared_dst && v4->ip != dst) continue;
+            l3_id_t l3_id = v4->l3_id;
+            netpkt_t* l4pkt = netpkt_view(pkt, l4_off, l4_len);
+            if (!l4pkt) continue;
+            if (proto == PROTO_TCP) {
+                return tcp_input(IP_VER4, &src, &dst, l3_id, l4pkt);
+            }
+            else {
+                l4_input_result_t result = udp_input(IP_VER4, &src, &dst, l3_id, l4pkt, include_shared, &checksum_done);
+                if (match_count == 1 && result == L4_INPUT_NO_LISTENER && ip_header) icmp_send_port_unreachable(l3_id, src, ip_header, ip_header_len, pkt, l4_off, l4_len);
+                if (match_count == 1) return result;
+                if (result == L4_INPUT_HANDLED) ret = result;
+            }
+            include_shared = false;
+        }
+        return ret;
+    }
+
+    if (proto != PROTO_UDP && proto != PROTO_ICMP) return L4_INPUT_DROP;
+    for (int i = 0; i < ccount; i++) {
         l3_ipv4_interface_t* v4 = cand[i];
-        if (!v4 || !v4->ip || !v4->mask) continue;
-        if (v4->is_localhost) continue;
+        if (!v4->ip || v4->is_localhost || !v4->mask) continue;
         if (ipv4_broadcast_calc(v4->ip, v4->mask) != dst) continue;
 
         netpkt_t* l4pkt = netpkt_view(pkt, l4_off, l4_len);
-        if (!l4pkt) {
-            if (proto != PROTO_UDP) return;
-            continue;
+        if (proto == PROTO_ICMP) {
+            if (!l4pkt) return L4_INPUT_DROP;
+            icmp_input(ifindex, l4pkt, src, dst);
+            return L4_INPUT_HANDLED;
         }
-        if (proto == PROTO_ICMP) icmp_input(ifindex, l4pkt, src, dst);
-        else if (!ipv4_deliver_transport(proto, src, dst, v4->l3_id, l4pkt, include_shared, NULL, &checksum_done)) netpkt_unref(l4pkt);
-        if (proto != PROTO_UDP) return;
+        if (!l4pkt) continue;
+        if (udp_input(IP_VER4, &src, &dst, v4->l3_id, l4pkt, include_shared, &checksum_done) == L4_INPUT_HANDLED) ret = L4_INPUT_HANDLED;
         include_shared = false;
     }
+    return ret;
 }
 
-void ipv4_input(uint8_t ifindex, netpkt_t* pkt, const uint8_t src_mac[MAC_ADDR_LEN]) {
+void ipv4_input(uint8_t ifindex, netpkt_t* pkt) {
     if (!pkt) return;
     uint32_t ip_len = netpkt_len(pkt);
     if (ip_len < sizeof(ipv4_hdr_t)) return;
@@ -396,14 +376,12 @@ void ipv4_input(uint8_t ifindex, netpkt_t* pkt, const uint8_t src_mac[MAC_ADDR_L
     memcpy(&ip, hdr_copy, sizeof(ip));
 
     uint16_t ip_totlen = bswap16(ip.total_length);
-    if (ip_totlen < hdr_len) return;
-    if (ip_len < ip_totlen) return;
-    (void)netpkt_trim(pkt, ip_totlen);
+    if (ip_totlen < hdr_len || ip_totlen > ip_len || !netpkt_trim(pkt, ip_totlen)) return;
 
     uint32_t src = bswap32(ip.src_ip);
     uint32_t dst = bswap32(ip.dst_ip);
 
-    if (ipv4_is_loopback(src)) {
+    if (ipv4_is_loopback(src) || ipv4_is_loopback(dst)) {
         l2_interface_t* l2 = l2_interface_find_by_index(ifindex);
         if (!l2 || l2->link_kind != NET_LINK_LOOPBACK) return;
     }
@@ -419,8 +397,10 @@ void ipv4_input(uint8_t ifindex, netpkt_t* pkt, const uint8_t src_mac[MAC_ADDR_L
     if (off || more) {
         if (!l4_len) return;
         if (more && (l4_len & 7)) return;
-        if (off + l4_len > NET_FRAGBUF_DEFAULT_MAX_LEN) return;
+        if (off + l4_len > NET_FRAGBUF_DEFAULT_MAX_LEN - sizeof(ipv4_hdr_t)) return;
 
+        l2_interface_t* l2 = l2_interface_find_by_index(ifindex);
+        if (!l2) return;
         uint32_t now = (uint32_t)get_time();
         ipv4_reass_slot_t* slot = NULL;
         uint16_t ident = bswap16(ip.identification);
@@ -428,7 +408,8 @@ void ipv4_input(uint8_t ifindex, netpkt_t* pkt, const uint8_t src_mac[MAC_ADDR_L
         for (int i = 0; i < IPV4_REASS_SLOTS; i++) {
             ipv4_reass_slot_t* s = &g_ipv4_reass[i];
             if (!s->used) continue;
-            if (now - s->last_update_ms > 60000) {
+            l2_interface_t* bound = l2_interface_find_by_index(s->ifindex);
+            if (!bound || bound->generation != s->generation || now - s->last_update_ms >= 60000) {
                 ipv4_reass_free(s);
                 continue;
             }
@@ -442,6 +423,7 @@ void ipv4_input(uint8_t ifindex, netpkt_t* pkt, const uint8_t src_mac[MAC_ADDR_L
                 slot->used = 1;
                 net_fragbuf_init(&slot->frag);
                 slot->ifindex = ifindex;
+                slot->generation = l2->generation;
                 slot->ident = ident;
                 slot->proto = proto;
                 slot->src = src;
@@ -452,6 +434,14 @@ void ipv4_input(uint8_t ifindex, netpkt_t* pkt, const uint8_t src_mac[MAC_ADDR_L
         }
 
         if (!slot) return;
+        if (!off) {
+            uint32_t max_len = NET_FRAGBUF_DEFAULT_MAX_LEN - hdr_len;
+            if (slot->frag.max_end > max_len) {
+                ipv4_reass_free(slot);
+                return;
+            }
+            slot->frag.max_len = max_len;
+        }
         if (!net_fragbuf_add(&slot->frag, pkt, hdr_len, off, l4_len, more)) {
             ipv4_reass_free(slot);
             return;
@@ -465,6 +455,10 @@ void ipv4_input(uint8_t ifindex, netpkt_t* pkt, const uint8_t src_mac[MAC_ADDR_L
         slot->last_update_ms = now;
 
         if (!net_fragbuf_complete(&slot->frag)) return;
+        if (!slot->first_header_len || slot->frag.total_len > NET_FRAGBUF_DEFAULT_MAX_LEN - slot->first_header_len) {
+            ipv4_reass_free(slot);
+            return;
+        }
 
         netpkt_t* reassembled = net_fragbuf_take_packet(&slot->frag);
         if (!reassembled) {

@@ -10,48 +10,48 @@
 #include "networking/internet_layer/ipv6_utils.h"
 #include "networking/interface_manager.h"
 #include "std/memory.h"
+#include "alloc/allocate.h"
 
-static mdns_tx_target_t g_mdns[MAX_L3_INTERFACES];
+static mdns_tx_target_t* g_mdns;
+static uint16_t g_mdns_cap;
 static uint16_t g_mdns_count = 0;
 static volatile uint8_t g_dns_daemon_running;
 static volatile uint8_t g_dns_daemon_pending;
 static volatile uint8_t g_dns_dirty;
 
-static uint32_t mdns_sync(const uint8_t* group4, const uint8_t* group6) {
+static bool mdns_reserve_target() {
+    if (g_mdns_count < g_mdns_cap) return true;
+    uint16_t cap = g_mdns_cap ? g_mdns_cap * 2 : MAX_IPV4_PER_INTERFACE + MAX_IPV6_PER_INTERFACE;
+    if (cap > MAX_L3_INTERFACES) cap = MAX_L3_INTERFACES;
+    mdns_tx_target_t* targets = reallocate(g_mdns, cap * sizeof(*targets));
+    if (!targets) return false;
+    g_mdns = targets;
+    g_mdns_cap = cap;
+    return true;
+}
+
+static uint32_t mdns_sync(const uint8_t* group4, const uint8_t* group6, uint32_t* retained) {
+    const SocketOptions options = {.flags = SOCK_OPT_TTL | SOCK_OPT_MULTICAST_HOPS | SOCK_OPT_MULTICAST_LOOP | SOCK_OPT_NONBLOCK, .multicast_hops = 255, .multicast_loop = 0, .ttl = 255};
     uint32_t changed = 0;
+    *retained = 0;
     uint16_t out = 0;
     for (uint16_t i = 0; i < g_mdns_count; i++) {
         bool valid = false;
         if (g_mdns[i].sock && g_mdns[i].ver == IP_VER4) {
-            l3_ipv4_interface_t *v4 = l3_ipv4_find_by_id(g_mdns[i].l3_id);
+            l3_ipv4_interface_t *v4 = l3_v4(g_mdns[i].l3_id);
             valid = ipv4_l3_is_ready(v4) && !v4->is_localhost && v4->generation == g_mdns[i].l3_generation;
-            if (valid) {
-                valid = false;
-                for (uint8_t j = 0; j < v4->l2->ipv4_mcast_count; j++) {
-                    if (v4->l2->ipv4_mcast[j] == DNS_MDNS_GROUP_V4) {
-                        valid = true;
-                        break;
-                    }
-                }
-            }
+            if (valid) valid = l2_ipv4_mcast_has(v4->l2, DNS_MDNS_GROUP_V4);
         } else if (g_mdns[i].sock && g_mdns[i].ver == IP_VER6) {
-            l3_ipv6_interface_t *v6 = l3_ipv6_find_by_id(g_mdns[i].l3_id);
+            l3_ipv6_interface_t *v6 = l3_v6(g_mdns[i].l3_id);
             valid = ipv6_l3_is_ready(v6) && !v6->is_localhost && v6->generation == g_mdns[i].l3_generation;
-            if (valid) {
-                valid = false;
-                for (uint8_t j = 0; j < v6->l2->ipv6_mcast_count; j++) {
-                    if (ipv6_cmp(v6->l2->ipv6_mcast[j], group6) == 0) {
-                        valid = true;
-                        break;
-                    }
-                }
-            }
+            if (valid) valid = l2_ipv6_mcast_has(v6->l2, group6);
         }
         if (!valid) {
             if (g_mdns[i].sock) close_socket(g_mdns[i].sock);
             if (g_mdns[i].ifindex && g_mdns[i].ifindex <= MAX_L2_INTERFACES) changed |= 1u << (g_mdns[i].ifindex - 1u);
             continue;
         }
+        if (g_mdns[i].ifindex && g_mdns[i].ifindex <= MAX_L2_INTERFACES) *retained |= 1u << (g_mdns[i].ifindex - 1);
         if (out != i) g_mdns[out] = g_mdns[i];
         out++;
     }
@@ -73,8 +73,9 @@ static uint32_t mdns_sync(const uint8_t* group4, const uint8_t* group6) {
                 }
             }
             if (have_socket) continue;
+            if (!mdns_reserve_target()) return changed;
 
-            socket_handle_t s = create_socket(PROTO_UDP, &(SocketOptions){.flags = SOCK_OPT_TTL | SOCK_OPT_NONBLOCK, .ttl = 255});
+            socket_handle_t s = create_socket(SOCKET_KIND_UDP, PROTO_UDP, &options);
             if (!s) continue;
 
             SockBindSpec spec = {.kind = BIND_L3, .ver = IP_VER4, .l3_id = v4->l3_id};
@@ -107,8 +108,9 @@ static uint32_t mdns_sync(const uint8_t* group4, const uint8_t* group6) {
                 }
             }
             if (have_socket) continue;
+            if (!mdns_reserve_target()) return changed;
 
-            socket_handle_t s = create_socket(PROTO_UDP, &(SocketOptions){.flags = SOCK_OPT_TTL | SOCK_OPT_NONBLOCK, .ttl = 255});
+            socket_handle_t s = create_socket(SOCKET_KIND_UDP, PROTO_UDP, &options);
             if (!s) continue;
 
             SockBindSpec spec = {.kind = BIND_L3, .ver = IP_VER6, .l3_id = v6->l3_id};
@@ -147,8 +149,9 @@ static int dns_deamon_entry(int argc, char* argv[]) {
     memcpy(mdns_v4_addr, &mdns_v4, 4);
     ipv6_make_multicast(0x02, IPV6_MCAST_MDNS, 0, mdns_v6);
 
-    uint32_t changed = mdns_sync(mdns_v4_addr, mdns_v6);
-    if (changed) mdns_reprobe(changed);
+    uint32_t retained = 0;
+    uint32_t changed = mdns_sync(mdns_v4_addr, mdns_v6, &retained);
+    if (changed) mdns_network_changed(changed, retained);
 
     const uint32_t tick_ms = 100;
     const uint32_t sync_ms = 1000;
@@ -162,8 +165,8 @@ static int dns_deamon_entry(int argc, char* argv[]) {
         uint32_t now_ms = (uint32_t)get_time();
         if (dirty || now_ms - last_socket_sync_ms >= sync_ms) {
             last_socket_sync_ms = now_ms;
-            changed = mdns_sync(mdns_v4_addr, mdns_v6);
-            if (changed) mdns_reprobe(changed);
+            changed = mdns_sync(mdns_v4_addr, mdns_v6, &retained);
+            if (changed) mdns_network_changed(changed, retained);
         }
 
         uint8_t buf[900];
@@ -187,6 +190,9 @@ static int dns_deamon_entry(int argc, char* argv[]) {
 
     for (uint16_t i = 0; i < g_mdns_count; i++) close_socket(g_mdns[i].sock);
     g_mdns_count = 0;
+    release(g_mdns);
+    g_mdns = 0;
+    g_mdns_cap = 0;
 
     irq = irq_save_disable();
     g_dns_daemon_running = 0;

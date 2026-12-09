@@ -29,11 +29,11 @@
 #define MLD_MAX_QUERY_SOURCES 32
 
 typedef struct {
-    uint8_t used;
-    uint8_t ifindex;
     uint8_t group[16];
     uint32_t query_due_ms;
     uint32_t change_due_ms;
+    uint8_t used;
+    uint8_t ifindex;
     uint8_t query_pending;
     uint8_t query_source_count;
     uint8_t change_left;
@@ -72,8 +72,7 @@ static bool mld_dest_assigned(uint8_t ifindex, const uint8_t dst[16]) {
         if (!ipv6_l3_is_ready(v6)) continue;
         if (ipv6_cmp(v6->ip, dst) == 0) return true;
     }
-    for (int i = 0; i < (int)l2->ipv6_mcast_count; i++) if (ipv6_cmp(l2->ipv6_mcast[i], dst) == 0) return true;
-    return false;
+    return l2_ipv6_mcast_has(l2, dst);
 }
 
 static bool mld_send_message(uint8_t ifindex, const uint8_t dst_ip[16], uint8_t* icmp, uint32_t icmp_len) {
@@ -81,21 +80,18 @@ static bool mld_send_message(uint8_t ifindex, const uint8_t dst_ip[16], uint8_t*
     if (!l2) return false;
     uint8_t src_ip[16] = {0};
     uint8_t dst_mac[6];
-    for (int i = 0; i < MAX_IPV6_PER_INTERFACE; i++) {
-        l3_ipv6_interface_t* v6 = l2->l3_v6[i];
-        if (!ipv6_l3_is_ready(v6) || !ipv6_is_linklocal(v6->ip)) continue;
-        ipv6_cpy(src_ip, v6->ip);
-        break;
-    }
+    l3_ipv6_interface_t* v6 = l2_ipv6_ready_linklocal(l2);
+    if (v6) ipv6_cpy(src_ip, v6->ip);
     ipv6_multicast_mac(dst_ip, dst_mac);
 
-    wr_be16(icmp+2, 0);
-    wr_be16(icmp + 2, checksum16_pipv6(src_ip, dst_ip, PROTO_ICMPV6, icmp, icmp_len));
+    wr_be16(icmp + offsetof(icmpv6_hdr_t, checksum), 0);
+    uint16_t checksum = checksum16_pipv6(src_ip, dst_ip, PROTO_ICMPV6, icmp, icmp_len);
+    wr_be16(icmp + offsetof(icmpv6_hdr_t, checksum), checksum);
     const uint8_t hbh[8] = {PROTO_ICMPV6,0,5,2,0,0,1,0};
 
     uint32_t payload_len = (uint32_t)sizeof(hbh) + icmp_len;
     uint32_t total = (uint32_t)sizeof(ipv6_hdr_t) + payload_len;
-    uint32_t headroom = (((uint32_t)sizeof(eth_hdr_t) + 7u) & ~7u);
+    uint32_t headroom = ALIGN_UP(sizeof(eth_hdr_t), 8);
 
     netpkt_t* pkt = netpkt_alloc(total, headroom, 0);
     if(!pkt) return false;
@@ -213,15 +209,8 @@ static int mld_daemon_entry(int argc, char* argv[]) {
             mld_state_t* s = &mld_states[i];
             if(!s->used) continue;
 
-            bool joined = false;
             l2_interface_t* l2 = l2_interface_find_by_index(s->ifindex);
-            if (l2) {
-                for (int j = 0; j < (int)l2->ipv6_mcast_count; j++) {
-                    if (ipv6_cmp(l2->ipv6_mcast[j], s->group) != 0) continue;
-                    joined = true;
-                    break;
-                }
-            }
+            bool joined = l2_ipv6_mcast_has(l2, s->group);
             if (!joined) {
                 s->query_pending = 0;
                 if (s->change_kind == MLD_REPORT_JOIN) s->change_left = 0;

@@ -90,10 +90,10 @@ static int tcp_daemon_entry(int argc, char *argv[]) {
             if (check_pmtu && (flow->base.state == TCP_ESTABLISHED || flow->base.state == TCP_CLOSE_WAIT) && l3_generation(flow->base.l3_id) == flow->base.l3_generation) { 
                 bool ready = false;
                 if (flow->base.remote.ver == IP_VER4) {
-                    l3_ipv4_interface_t *l3 = l3_ipv4_find_by_id(flow->base.l3_id);
+                    l3_ipv4_interface_t *l3 = l3_v4(flow->base.l3_id);
                     ready = ipv4_l3_is_ready(l3) && l3_ipv4_effective_mtu(l3) > sizeof(ipv4_hdr_t) + sizeof(tcp_hdr_t);
                 } else if (flow->base.remote.ver == IP_VER6) {
-                    l3_ipv6_interface_t *l3 = l3_ipv6_find_by_id(flow->base.l3_id);
+                    l3_ipv6_interface_t *l3 = l3_v6(flow->base.l3_id);
                     ready = ipv6_l3_is_ready(l3) && l3_ipv6_effective_mtu(l3) > sizeof(ipv6_hdr_t) + sizeof(tcp_hdr_t);
                 }
                 if (ready) {
@@ -108,28 +108,40 @@ static int tcp_daemon_entry(int argc, char *argv[]) {
                 }
             }
 
+            irq = irq_save_disable();
+            if (flow->base.retired) {
+                irq_restore(irq);
+                tcp_flow_put(flow);
+                continue;
+            }
             if (flow->base.state == TCP_TIME_WAIT) {
                 flow->timer.time_wait_ms += elapsed_ms;
                 if (flow->timer.time_wait_ms >= TCP_2MSL_MS) retire_flow = true;
             }
 
             if (!retire_flow && flow->base.state == TCP_FIN_WAIT_2) {
-                flow->timer.fin_wait2_ms += elapsed_ms;
-                if (flow->timer.fin_wait2_ms >= TCP_2MSL_MS) retire_flow = true;
+                if (!flow->base.orphaned) flow->timer.fin_wait2_ms = 0;
+                else {
+                    flow->timer.fin_wait2_ms += elapsed_ms;
+                    if (flow->timer.fin_wait2_ms >= TCP_2MSL_MS) retire_flow = true;
+                }
             }
 
             if (retire_flow) {
-                tcp_free_flow(flow);
+                tcp_free_flow(flow, flow->base.state == TCP_TIME_WAIT);
+                irq_restore(irq);
                 tcp_flow_put(flow);
                 continue;
             }
+            irq_restore(irq);
 
             if (flow->timer.delayed_ack_pending) {
                 flow->timer.delayed_ack_timer_ms += elapsed_ms;
                 if (flow->timer.delayed_ack_timer_ms >= TCP_DELAYED_ACK_MS) tcp_send_ack_now(flow);
             }
 
-            if (flow->tx.snd_wnd > 0) {
+            irq = irq_save_disable();
+            if (!flow->base.retired && flow->tx.snd_wnd > 0) {
                 tcp_tx_seg_t *best = tcp_find_first_unacked(flow);
                 if (best && best->persist) {
                     best->persist = 0;
@@ -139,6 +151,8 @@ static int tcp_daemon_entry(int argc, char *argv[]) {
                     }
                 }
             }
+
+            irq_restore(irq);
 
             if (flow->tx.cork && flow->tx.nagle_len && flow->tx.snd_wnd > 0) {
                 uint32_t left = UINT32_MAX - flow->tx.cork_ms;
@@ -175,6 +189,52 @@ static int tcp_daemon_entry(int argc, char *argv[]) {
 
             if (flow->tx.fin_tx_pending) tcp_try_send_pending_fin(flow);
 
+            irq = irq_save_disable(); //TODO lock
+            if (flow->base.retired) {
+                irq_restore(irq);
+                tcp_flow_put(flow);
+                continue;
+            }
+            bool persist_state = flow->base.state == TCP_ESTABLISHED || flow->base.state == TCP_CLOSE_WAIT || flow->base.state == TCP_FIN_WAIT_1 || flow->base.state == TCP_FIN_WAIT_2 || flow->base.state == TCP_CLOSING || flow->base.state == TCP_LAST_ACK;
+            if (persist_state) tcp_uto_update_zero_window(flow);
+            else flow->timer.user_timeout_zero_window = 0;
+
+            bool timeout = persist_state && tcp_orphan_persist_expired(flow, get_time());
+            if (persist_state && flow->timer.user_timeout_ms) {
+                uint32_t timeout_ms = flow->timer.user_timeout_ms;
+                uint64_t timeout_now_ms = get_time();
+                if (TCP_SEQ_GT(flow->tx.snd_nxt, flow->tx.snd_una)) {
+                    if (!flow->timer.user_timeout_oldest_valid) {
+                        for (uint32_t i = 0; i < TCP_MAX_TX_SEGS; i++) {
+                            const tcp_tx_seg_t *seg = &flow->tx.txq[i];
+                            if (!seg->used || !seg->first_sent_valid) continue;
+                            if (!flow->timer.user_timeout_oldest_valid || seg->first_sent_ms < flow->timer.user_timeout_oldest_sent_ms) {
+                                flow->timer.user_timeout_oldest_sent_ms = seg->first_sent_ms;
+                                flow->timer.user_timeout_oldest_valid = 1;
+                            }
+                        }
+                    }
+                    timeout = flow->timer.user_timeout_oldest_valid && timeout_now_ms - flow->timer.user_timeout_oldest_sent_ms >= timeout_ms;
+                }
+                if (!timeout && flow->timer.user_timeout_zero_window) timeout = timeout_now_ms - flow->timer.user_timeout_zero_since_ms >= timeout_ms;
+                if (!timeout && flow->timer.keepalive_on && flow->timer.keepalive_probes && flow->base.state == TCP_ESTABLISHED && !flow->tx.fin_tx_pending && 
+                    !flow->tx.nagle_len && flow->tx.snd_nxt == flow->tx.snd_una) timeout = timeout_now_ms - flow->timer.keepalive_first_probe_ms >= timeout_ms;
+            }
+            if (timeout) {
+                tcp_flow_note_socket_error(flow, SOCK_ERR_TIMED_OUT);
+                tcp_free_flow(flow, false);
+                irq_restore(irq);
+                tcp_flow_put(flow);
+                continue;
+            } 
+            irq_restore(irq);
+
+            irq = irq_save_disable();
+            if (flow->base.retired) {
+                irq_restore(irq);
+                tcp_flow_put(flow);
+                continue;
+            }
             if (!flow->tx.fin_tx_pending && !flow->tx.nagle_len && flow->timer.keepalive_on && flow->base.state == TCP_ESTABLISHED && flow->timer.keepalive_ms && flow->tx.snd_nxt == flow->tx.snd_una) {
                 uint32_t limit = flow->timer.keepalive_probes ? flow->timer.keepalive_interval_ms : flow->timer.keepalive_ms;
                 if (limit < 1000) limit = 1000;
@@ -184,9 +244,10 @@ static int tcp_daemon_entry(int argc, char *argv[]) {
                 if (flow->timer.keepalive_idle_ms >= limit) {
                     if (flow->timer.keepalive_probes >= flow->timer.keepalive_count && !flow->timer.user_timeout_ms) retire_flow = true;
                     else {
-                        uint32_t seq = flow->tx.snd_nxt ? flow->tx.snd_nxt-1 : 0;
+                        uint32_t seq = flow->tx.snd_nxt-1;
                         if (tcp_timer_send_ack_segment(flow, seq, NULL, 0)){
-                            flow->timer.keepalive_probes++;
+                            if (!flow->timer.keepalive_probes) flow->timer.keepalive_first_probe_ms = get_time();
+                            if (flow->timer.keepalive_probes < UINT32_MAX) flow->timer.keepalive_probes++;
                             flow->timer.keepalive_idle_ms = 0;
                         } else { 
                             uint32_t retry_ms = flow->timer.keepalive_interval_ms;
@@ -200,12 +261,20 @@ static int tcp_daemon_entry(int argc, char *argv[]) {
             
             if (retire_flow) {
                 tcp_flow_note_socket_error(flow, SOCK_ERR_TIMED_OUT);
-                tcp_free_flow(flow);
+                tcp_free_flow(flow, false);
+                irq_restore(irq);
                 tcp_flow_put(flow);
                 continue;
             }
+            irq_restore(irq);
 
-            bool persist_state = flow->base.state == TCP_ESTABLISHED || flow->base.state == TCP_CLOSE_WAIT || flow->base.state == TCP_FIN_WAIT_1 || flow->base.state == TCP_FIN_WAIT_2 || flow->base.state == TCP_CLOSING || flow->base.state == TCP_LAST_ACK;
+            irq = irq_save_disable();
+            if (flow->base.retired || flow->base.state == TCP_STATE_CLOSED || flow->base.state == TCP_TIME_WAIT) {
+                irq_restore(irq);
+                tcp_flow_put(flow);
+                continue;
+            }
+            persist_state = flow->base.state != TCP_SYN_SENT && flow->base.state != TCP_SYN_RECEIVED;
             if (persist_state && flow->tx.snd_wnd == 0 && (TCP_SEQ_GT(flow->tx.snd_nxt, flow->tx.snd_una) || flow->tx.nagle_len || flow->tx.fin_tx_pending)) {
                 if (!flow->timer.persist_active) tcp_persist_start(flow);
                 else {
@@ -218,7 +287,7 @@ static int tcp_daemon_entry(int argc, char *argv[]) {
                         uint16_t probe_len = 0;
 
                         uint32_t probe_seq = flow->tx.snd_una;
-                        if (!best && flow->tx.fin_tx_pending && flow->tx.snd_nxt == flow->tx.snd_una && flow->tx.snd_nxt) probe_seq = flow->tx.snd_nxt - 1;
+                        if (!best && flow->tx.fin_tx_pending && flow->tx.snd_nxt == flow->tx.snd_una) probe_seq = flow->tx.snd_nxt - 1;
 
                         const uint8_t *best_payload = tcp_tx_seg_payload_ptr(best);
                         if (best && best_payload && best->len && TCP_SEQ_GEQ(probe_seq, best->seq) && TCP_SEQ_LT(probe_seq, best->seq + best->len)) {
@@ -243,33 +312,6 @@ static int tcp_daemon_entry(int argc, char *argv[]) {
                 }
             } else tcp_persist_reset(flow);
 
-            if (flow->timer.user_timeout_ms && persist_state) {
-                uint32_t oldest_ms = 0;
-                uint32_t current_ms = (uint32_t)get_time();
-                if (TCP_SEQ_GT(flow->tx.snd_nxt, flow->tx.snd_una)) {
-                    for (uint32_t i = 0; i < TCP_MAX_TX_SEGS; i++) {
-                        tcp_tx_seg_t *seg = &flow->tx.txq[i];
-                        if (!seg->used || !seg->first_sent_valid) continue;
-                        uint32_t age_ms = current_ms - seg->first_sent_ms;
-                        if (age_ms > oldest_ms) oldest_ms = age_ms;
-                    }
-                }
-            
-                bool waiting = (flow->tx.snd_wnd == 0 && flow->tx.nagle_len) || (flow->timer.keepalive_on && flow->timer.keepalive_probes);
-                if (waiting) {
-                    uint32_t left = UINT32_MAX - flow->timer.user_timeout_wait_ms;
-                    if (elapsed_ms >= left) flow->timer.user_timeout_wait_ms = UINT32_MAX;
-                    else flow->timer.user_timeout_wait_ms += elapsed_ms;
-                } else flow->timer.user_timeout_wait_ms = 0;
-
-                if (oldest_ms >= flow->timer.user_timeout_ms || (waiting && flow->timer.user_timeout_wait_ms >= flow->timer.user_timeout_ms)) {
-                    tcp_flow_note_socket_error(flow, SOCK_ERR_TIMED_OUT);
-                    tcp_free_flow(flow);
-                    tcp_flow_put(flow);
-                    continue;
-                }
-            } else flow->timer.user_timeout_wait_ms = 0;
-
             if (TCP_SEQ_GT(flow->tx.snd_nxt, flow->tx.snd_una)) {
                 tcp_tx_seg_t *seg = tcp_find_first_unacked(flow);
                 if (seg && !(flow->tx.snd_wnd == 0 && !seg->syn)) {
@@ -279,7 +321,7 @@ static int tcp_daemon_entry(int argc, char *argv[]) {
                         if (seg->retransmit_cnt >= retries) retire_flow = true;
                         else {
                             bool sent = tcp_retransmit_seg(flow, seg);
-                            bool local_syn_failure = !sent && !seg->partial_sent && seg->syn && flow->base.state == TCP_SYN_SENT;
+                            bool local_syn_failure = !sent && !seg->partial_sent && seg->syn && (flow->base.state == TCP_SYN_SENT || flow->base.state == TCP_SYN_RECEIVED);
                             if (!sent) seg->timer_ms = 0;
                             if (local_syn_failure && seg->local_failures < UINT8_MAX) seg->local_failures++;
                             if (local_syn_failure && seg->local_failures >= TCP_MAX_SYN_SEND_FAILURES) { 
@@ -305,8 +347,9 @@ static int tcp_daemon_entry(int argc, char *argv[]) {
 
             if (retire_flow) {
                 tcp_flow_note_socket_error(flow, retire_error);
-                tcp_free_flow(flow);
+                tcp_free_flow(flow, false);
             }
+            irq_restore(irq);
             tcp_flow_put(flow);
         }
 

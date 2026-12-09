@@ -3,22 +3,6 @@
 #include "networking/network.h"
 #include "networking/interface_manager.h"
 
-bool ipv6_is_unspecified(const uint8_t ip[16]) {
-    for (int i = 0; i < 16; i++) if (ip[i] != 0) return false;
-    return true;
-}
-
-bool ipv6_is_loopback(const uint8_t ip[16]) {
-    for (int i = 0; i < 15; i++) if (ip[i] != 0) return false;
-    return ip[15] == 1;
-}
-
-bool ipv6_is_multicast(const uint8_t ip[16]) { return ip[0] == 0xFF; }
-
-bool ipv6_is_ula(const uint8_t ip[16]) { return (ip[0] & 0xFE) == 0xFC; }
-
-bool ipv6_is_linklocal(const uint8_t ip[16]) { return ip[0] == 0xFE && (ip[1] & 0xC0) == 0x80; }
-
 bool ipv6_l3_is_active(l3_ipv6_interface_t *v6) {
     if (!v6 || !v6->l2) return false;
     if (!l2_interface_is_operational(v6->l2)) return false;
@@ -32,22 +16,6 @@ bool ipv6_l3_is_ready(l3_ipv6_interface_t *v6) {
     if (v6->dad_state != IPV6_DAD_OK) return false;
     return true;
 }
-
-bool ipv6_l3_is_tcp_usable(l3_ipv6_interface_t *v6) {
-    if (!ipv6_l3_is_active(v6)) return false;
-    if (v6->is_localhost) return false;
-    if (ipv6_is_unspecified(v6->ip) || ipv6_is_placeholder_gua(v6->ip)) return false;
-    if (v6->dad_state == IPV6_DAD_FAILED) return false;
-    if (!(v6->kind & IPV6_ADDRK_LINK_LOCAL) && v6->dad_state != IPV6_DAD_OK) return false;
-    return true;
-}
-
-int ipv6_cmp(const uint8_t a[16], const uint8_t b[16]) {
-    for (int i = 0; i < 16; i++) if (a[i] != b[i]) return (int)a[i] - (int)b[i];
-    return 0;
-}
-
-void ipv6_cpy(uint8_t dst[16], const uint8_t src[16]) { memcpy(dst, src, 16); }
 
 int ipv6_common_prefix_len(const uint8_t a[16], const uint8_t b[16]) {
     for (int i = 0; i < 16; i++) {
@@ -71,7 +39,7 @@ void ipv6_prefix_network(const uint8_t ip[16], uint8_t prefix_len, uint8_t out[1
 
     int fb = prefix_len / 8;
     int rb = prefix_len % 8;
-    for (int i = fb + (rb > 0); i < 16; i++) out[i] = 0;
+    memset(out + fb + (rb > 0), 0, 16 - fb - (rb > 0));
     if (rb) out[fb] &= (uint8_t)(0xFF << (8 - rb));
 }
 
@@ -98,10 +66,6 @@ void ipv6_make_multicast(uint8_t scope, ipv6_mcast_kind_t kind, const uint8_t un
             out[15] = 0x02;
             break;
         case IPV6_MCAST_MLDV2_ROUTERS:
-            out[11] = 0x00;
-            out[12] = 0x00;
-            out[13] = 0x00;
-            out[14] = 0x00;
             out[15] = 0x16;
             break;
         case IPV6_MCAST_SOLICITED_NODE:
@@ -152,11 +116,13 @@ bool ipv6_parse(const char* s, uint8_t out[16]) {
             if (*p == 0) break;
         } else {
             p++;
+            if (!*p) return false;
         }
     }
 
     int fill = 8 - wi, o = 0;
     if (zpos < 0 && wi != 8) return false;
+    if (zpos >= 0 && fill == 0) return false;
 
     for (int i = 0; i < 8; i++) {
         uint16_t w;
@@ -248,7 +214,6 @@ void ipv6_make_lla_from_mac(uint8_t ifindex, uint8_t out[16]) {
     out[0] = 0xFE;
     out[1] = 0x80;
     if (!mac) {
-        out[8] = 0x02 ^ 0x02;
         out[9] = ifindex;
         out[10] = 0x00;
         out[11] = 0xFF;

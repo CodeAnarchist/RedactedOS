@@ -30,33 +30,10 @@ typedef struct tcp_socket {
     CRingBuffer pending;
     bool listening;
     bool closed;
+    bool close_logged;
+    bool linger_wait;
+    uint64_t linger_start;
 } tcp_socket_t;
-
-static int32_t tcp_socket_backlog_len(tcp_socket_t* s) {
-    if (!s) return 0;
-
-    irq_flags_t irq = irq_save_disable();
-    int32_t len = (int32_t)cring_size(&s->pending);
-    irq_restore(irq);
-    return len;
-}
-
-static ksocket_t* tcp_socket_pop_pending_at(tcp_socket_t* s, uint32_t idx, ksocket_t* expected) {
-    if (!s) return NULL;
-
-    irq_flags_t irq = irq_save_disable();
-    ksocket_t** item = (ksocket_t**)cring_at(&s->pending, idx);
-    if (!item || (expected && *item != expected)) {
-        irq_restore(irq);
-        return NULL;
-    }
-
-    ksocket_t* client = NULL;
-    if (idx == 0) cring_pop(&s->pending, &client);
-    else cring_remove(&s->pending, idx, &client);
-    irq_restore(irq);
-    return client;
-}
 
 static void tcp_socket_reset_connection(tcp_socket_t* s, bool abort_flow) {
     if (!s) return;
@@ -73,7 +50,7 @@ static void tcp_socket_abort_pending(ksocket_t* owner) {
     tcp_socket_t* child = (tcp_socket_t*)socket_core_impl(owner);
     if (child && child->flow.flow_generation) tcp_socket_reset_connection(child, true);
 
-    socket_core_close_socket(owner);
+    socket_core_close_socket(owner, false);
     socket_core_put(owner);
 }
 
@@ -91,6 +68,7 @@ static int32_t tcp_socket_connection_state(tcp_socket_t* s) {
     }
 
     tcp_state_t state = flow->base.state;
+    bool unread = flow->rx.rcv_buf && TCP_SEQ_GT(flow->rx.rcv_data_nxt, flow->rx.rcv_base);
     tcp_flow_put(flow);
 
     if (state == TCP_ESTABLISHED || state == TCP_CLOSE_WAIT) {
@@ -99,6 +77,7 @@ static int32_t tcp_socket_connection_state(tcp_socket_t* s) {
     }
 
     if (state == TCP_STATE_CLOSED || state == TCP_TIME_WAIT) {
+        if (unread) return -1;
         if (tcp_flow_release_closed(&s->flow) == TCP_BUSY) return 0;
         tcp_socket_reset_connection(s, false);
         return -1;
@@ -110,11 +89,11 @@ static int32_t tcp_socket_connection_state(tcp_socket_t* s) {
 socket_impl_t socket_tcp_create(ksocket_t* owner, const SocketOptions* extra) {
     if (!owner) return NULL;
 
-    SockOptFlags supported = SOCK_OPT_KEEPALIVE | SOCK_OPT_SEND_TIMEOUT | SOCK_OPT_RECV_TIMEOUT | SOCK_OPT_BUF_SIZE | SOCK_OPT_DEBUG | SOCK_OPT_DONTFRAG | SOCK_OPT_TTL | SOCK_OPT_SEND_BUF_SIZE | SOCK_OPT_TCP_NO_DELAY | SOCK_OPT_NONBLOCK | SOCK_OPT_DONTROUTE | SOCK_OPT_REUSEADDR | SOCK_OPT_TCP_MAXSEG | SOCK_OPT_LINGER | SOCK_OPT_TCP_SACK | SOCK_OPT_TCP_DSACK | SOCK_OPT_TCP_KEEPIDLE | SOCK_OPT_TCP_KEEPINTVL | SOCK_OPT_TCP_KEEPCNT | SOCK_OPT_TCP_USER_TIMEOUT | SOCK_OPT_TCP_QUICKACK | SOCK_OPT_TCP_CORK | SOCK_OPT_TCP_SYNCNT;
+    SockOptFlags supported = SOCKET_TCP_SUPPORTED_OPTIONS;
     if (extra) {
         if (extra->flags & ~supported) return NULL;
         if ((extra->flags & SOCK_OPT_DEBUG) && extra->debug_level > SOCK_DBG_ALL) return NULL;
-        if ((extra->flags & SOCK_OPT_BUF_SIZE) && !extra->buf_size) return NULL;
+        if ((extra->flags & SOCK_OPT_BUF_SIZE) && (!extra->buf_size || extra->buf_size > TCP_RCV_BUF_MAX)) return NULL;
         if ((extra->flags & SOCK_OPT_SEND_BUF_SIZE) && !extra->send_buf_size) return NULL;
     }
 
@@ -125,6 +104,9 @@ socket_impl_t socket_tcp_create(ksocket_t* owner, const SocketOptions* extra) {
     s->remoteEP.ver = IP_VER4;
     s->bindSpec.kind = BIND_ANY;
     if (extra) s->options = *extra;
+    s->options.mcast_count = 0;
+    s->options.mcast_groups = NULL;
+    if (s->options.debug_level == SOCK_DBG_OFF) s->options.flags &= ~SOCK_OPT_DEBUG;
     if (!(s->options.flags & SOCK_OPT_TCP_KEEPIDLE)) s->options.tcp_keepidle = 0;
     if (!(s->options.flags & SOCK_OPT_TCP_KEEPINTVL)) s->options.tcp_keepintvl = 0;
     if (!(s->options.flags & SOCK_OPT_TCP_KEEPCNT)) s->options.tcp_keepcnt = 0;
@@ -167,16 +149,6 @@ int32_t socket_setopt_tcp(socket_impl_t sh, SockOptFlags opt, const void* value,
     if (!s) return SOCK_ERR_INVAL;
 
     switch (opt) {
-        case SOCK_OPT_KEEPALIVE: {
-            if (!value || len != sizeof(uint32_t)) return SOCK_ERR_INVAL;
-            uint32_t v = 0;
-            memcpy(&v, value, sizeof(v));
-            if (v) {
-                s->options.flags |= SOCK_OPT_KEEPALIVE;
-            } else s->options.flags &= ~SOCK_OPT_KEEPALIVE;
-            if (s->flow.flow_generation) tcp_flow_apply_socket_options(&s->flow, &s->options, opt);
-            return SOCK_OK;
-        }
         case SOCK_OPT_TCP_KEEPIDLE:
         case SOCK_OPT_TCP_KEEPINTVL:
         case SOCK_OPT_TCP_KEEPCNT:
@@ -220,12 +192,13 @@ int32_t socket_setopt_tcp(socket_impl_t sh, SockOptFlags opt, const void* value,
             if (s->flow.flow_generation) tcp_flow_apply_socket_options(&s->flow, &s->options, opt);
             return SOCK_OK;
         }
+        case SOCK_OPT_KEEPALIVE:
         case SOCK_OPT_TCP_NO_DELAY: {
             if (!value || len != sizeof(uint32_t)) return SOCK_ERR_INVAL;
             uint32_t v = 0;
             memcpy(&v, value, sizeof(v));
-            if (v) s->options.flags |= SOCK_OPT_TCP_NO_DELAY;
-            else s->options.flags &= ~SOCK_OPT_TCP_NO_DELAY;
+            if (v) s->options.flags |= opt;
+            else s->options.flags &= ~opt;
             if (s->flow.flow_generation) tcp_flow_apply_socket_options(&s->flow, &s->options, opt);
             return SOCK_OK;
         }
@@ -239,6 +212,7 @@ int32_t socket_setopt_tcp(socket_impl_t sh, SockOptFlags opt, const void* value,
             if (s->flow.flow_generation) tcp_flow_apply_socket_options(&s->flow, &s->options, opt);
             return SOCK_OK;
         }
+        case SOCK_OPT_BIND_NO_CARRIER:
         case SOCK_OPT_REUSEADDR: {
             if (s->localPort || s->connected || s->listening) return SOCK_ERR_STATE;
             return socket_common_options_set(&s->options, opt, value, len);
@@ -268,6 +242,7 @@ int32_t socket_setopt_tcp(socket_impl_t sh, SockOptFlags opt, const void* value,
             if (!value || len != sizeof(SocketLinger)) return SOCK_ERR_INVAL;
             SocketLinger linger;
             memcpy(&linger, value, sizeof(linger));
+            s->linger_wait = false;
             if (linger.enabled) {
                 linger.enabled = 1;
                 s->options.linger = linger;
@@ -278,14 +253,6 @@ int32_t socket_setopt_tcp(socket_impl_t sh, SockOptFlags opt, const void* value,
             }
             return SOCK_OK;
         }
-        case SOCK_OPT_REUSEPORT:
-        case SOCK_OPT_MCAST_JOIN:
-        case SOCK_OPT_MCAST_LEAVE:
-        case SOCK_OPT_BROADCAST_ALLOWED:
-        case SOCK_OPT_FILTER:
-        case SOCK_OPT_SPECIAL:
-        case SOCK_OPT_PACKET_TRUNK:
-            return SOCK_ERR_UNSUP;
         case SOCK_OPT_BUF_SIZE: {
             if (!value || len != sizeof(uint32_t)) return SOCK_ERR_INVAL;
             if (s->flow.flow_generation || s->listening) return SOCK_ERR_STATE;
@@ -461,17 +428,11 @@ int32_t socket_getopt_tcp(socket_impl_t sh, int32_t opt, void* value, uint32_t* 
             v = (s->options.flags & SOCK_OPT_TCP_NO_DELAY) != 0;
             break;
         case SOCK_GET_OPT_SEND_BUF_SIZE:
-            v = s->options.send_buf_size;
+            v = tcp_clamp_sndbuf((s->options.flags & SOCK_OPT_SEND_BUF_SIZE) ? s->options.send_buf_size : 0);
             break;
         case SOCK_GET_OPT_TCP_MAXSEG:
             v = s->options.tcp_maxseg;
             break;
-        case SOCK_GET_OPT_REUSEPORT:
-        case SOCK_GET_MCAST_GROUPS:
-        case SOCK_GET_OPT_BROADCAST_ALLOWED:
-        case SOCK_GET_OPT_FILTER:
-        case SOCK_GET_OPT_PACKET_TRUNK:
-            return SOCK_ERR_UNSUP;
         case SOCK_GET_OPT_RECV_TIMEOUT:
         case SOCK_GET_OPT_SEND_TIMEOUT:
         case SOCK_GET_OPT_BUF_SIZE:
@@ -479,13 +440,14 @@ int32_t socket_getopt_tcp(socket_impl_t sh, int32_t opt, void* value, uint32_t* 
         case SOCK_GET_OPT_DONTFRAG:
         case SOCK_GET_OPT_TTL:
         case SOCK_GET_OPT_NONBLOCK:
+        case SOCK_GET_OPT_BIND_NO_CARRIER:
         case SOCK_GET_OPT_DONTROUTE:
         case SOCK_GET_OPT_REUSEADDR:
         case SOCK_GET_OPT_TCP_SACK:
         case SOCK_GET_OPT_TCP_DSACK:
             return socket_common_options_get(&s->options, opt, value, len);
         default:
-            return SOCK_ERR_INVAL;
+            return SOCK_ERR_UNSUP;
     }
 
     return socket_common_get_value(&v, sizeof(v), value, len);
@@ -503,25 +465,33 @@ int32_t socket_bind_tcp(socket_impl_t sh, const SockBindSpec* spec_in, uint16_t 
     ev.bind_spec = *spec_in;
     netlog_socket_event(&s->options, &ev);
 
-    if (s->localPort) return SOCK_ERR_BOUND;
-    if (!s->ownerSocket) return SOCK_ERR_SYS;
+    irq_flags_t irq = irq_save_disable(); //TODO lock
+    int32_t rc = SOCK_OK;
+    if (s->closed) rc = SOCK_ERR_STATE;
+    else if (s->localPort) rc = SOCK_ERR_BOUND;
+    else if (!s->ownerSocket) rc = SOCK_ERR_SYS;
+    else {
+        SockBindSpec spec = *spec_in;
+        if (!socket_bind_prepare_spec(&spec, PROTO_TCP, s->options.flags)) rc = SOCK_ERR_INVAL;
+        else {
+            int32_t bind_port = port;
+            socket_bind_token_t token = 0;
+            if (!bind_port) {
+                bind_port = socket_bind_alloc_ephemeral(s->ownerSocket, PROTO_TCP, &spec, s->options.flags & (SOCK_OPT_REUSEADDR | SOCK_OPT_BIND_NO_CARRIER), &token);
+                if (bind_port < 0) rc = SOCK_ERR_NO_PORT;
+            } else if (!socket_bind_insert(s->ownerSocket, PROTO_TCP, &spec, port, s->options.flags & (SOCK_OPT_REUSEADDR | SOCK_OPT_BIND_NO_CARRIER), true, &token)) rc = SOCK_ERR_BOUND;
 
-    SockBindSpec spec = *spec_in;
-    if (!socket_bind_prepare_spec(&spec, PROTO_TCP)) return SOCK_ERR_INVAL;
-
-    int32_t bind_port = port;
-    socket_bind_token_t token = 0;
-    if (bind_port == 0) {
-        bind_port = socket_bind_alloc_ephemeral(s->ownerSocket, PROTO_TCP, &spec, s->options.flags & SOCK_OPT_REUSEADDR, &token);
-        if (bind_port < 0) return SOCK_ERR_NO_PORT;
-    } else if (!socket_bind_insert(s->ownerSocket, PROTO_TCP, &spec, port, s->options.flags & SOCK_OPT_REUSEADDR, true, &token)) return SOCK_ERR_BOUND;
-
-    s->bindSpec = spec;
-    s->bindToken = token;
-    l2_interface_t *link = spec.kind == BIND_L2 ? l2_interface_find_by_index(spec.ifindex) : NULL;
-    s->bind_generation = link ? link->generation : 0;
-    s->localPort = (uint16_t)bind_port;
-    return SOCK_OK;
+            if (rc == SOCK_OK) { 
+                s->bindSpec = spec;
+                s->bindToken = token;
+                l2_interface_t *link = spec.kind == BIND_L2 ? l2_interface_find_by_index(spec.ifindex) : NULL;
+                s->bind_generation = link ? link->generation : 0;
+                s->localPort = (uint16_t)bind_port;
+            }
+        }
+    }
+    irq_restore(irq);
+    return rc;
 }
 
 int32_t socket_listen_tcp(socket_impl_t sh, int32_t backlog) {
@@ -537,7 +507,7 @@ int32_t socket_listen_tcp(socket_impl_t sh, int32_t backlog) {
     if (!pending) return SOCK_ERR_SYS;
 
     irq_flags_t irq = irq_save_disable();
-    if (!socket_bind_tcp_listen(s->bindToken)) {
+    if (s->closed || socket_core_is_closing(s->ownerSocket) || !socket_bind_tcp_listen(s->bindToken)) {
         irq_restore(irq);
         release(pending);
         return SOCK_ERR_BOUND;
@@ -547,49 +517,63 @@ int32_t socket_listen_tcp(socket_impl_t sh, int32_t backlog) {
     uint32_t keep = old_len < (uint32_t)cap ? old_len : (uint32_t)cap;
     cring_init(&s->pending, pending, (uint32_t)cap, sizeof(ksocket_t*));
     for (uint32_t i = 0; i < keep; i++) {
-        ksocket_t** old = (ksocket_t**)cring_at(&old_pending, i);
-        if (old) cring_push(&s->pending, old);
+        ksocket_t** old = (ksocket_t**)cring_front(&old_pending);
+        if (!old) break;
+        cring_push(&s->pending, old);
+        cring_drop(&old_pending);
     }
     s->listening = true;
     irq_restore(irq);
 
-    for (uint32_t i = keep; i < old_len; i++) {
-        ksocket_t** owner = (ksocket_t**)cring_at(&old_pending, i);
-        if (owner && *owner) tcp_socket_abort_pending(*owner);
+    ksocket_t* owner;
+    while (cring_pop(&old_pending, &owner)) {
+        if (owner) tcp_socket_abort_pending(owner);
     }
     if (old_pending.buffer) release(old_pending.buffer);
     return SOCK_OK;
 }
 
 //TODO replace polling with a socket wait queue when kernel events are present
-ksocket_t* socket_accept_tcp(socket_impl_t sh) {
+socket_handle_t socket_accept_tcp(socket_impl_t sh) {
     tcp_socket_t* s = (tcp_socket_t*)sh;
-    if (!s || !s->listening || !s->pending.buffer) return NULL;
+    if (!s) return 0;
 
     uint32_t start_ms = get_time();
     while (1) {
         irq_flags_t irq = irq_save_disable(); //TODO lock
-        ksocket_t** head = s->listening ? (ksocket_t**)cring_front(&s->pending) : NULL;
-        ksocket_t* owner = head ? *head : 0;
-        if (owner) socket_core_ref(owner);
-        irq_restore(irq);
-
-        if (owner) {
-            tcp_socket_t* client = (tcp_socket_t*)socket_core_impl(owner);
-            int32_t state = client ? tcp_socket_connection_state(client) : -1;
-            if (state != 0) {
-                ksocket_t* ready = tcp_socket_pop_pending_at(s, 0, owner);
-                socket_core_put(owner);
-                if (ready) {
-                    if (state > 0) return ready;
-                    tcp_socket_abort_pending(ready);
-                }
-                continue;
-            }
-            socket_core_put(owner);
+        if (socket_core_is_closing(s->ownerSocket) || !s->ownerSocket->pid || s->closed || !s->listening || !s->pending.buffer) {
+            irq_restore(irq);
+            return 0;
         }
 
-        if (socket_core_is_closing(s->ownerSocket) || s->closed || !s->listening || !s->pending.buffer) return NULL;
+        for (uint32_t i = 0; i < cring_size(&s->pending);) {
+            ksocket_t** head = (ksocket_t**)cring_at(&s->pending, i);
+            ksocket_t* child = head ? *head : NULL;
+            tcp_socket_t* client = child ? (tcp_socket_t*)child->impl : NULL;
+            if (!child || child->pid || child->app_refs || child->kind != SOCKET_KIND_TCP || !child->visible || socket_core_is_closing(child)) {
+                cring_remove(&s->pending, i, &child);
+                if (child && !child->pid && child->kind == SOCKET_KIND_TCP && !socket_core_is_closing(child)) tcp_socket_abort_pending(child);
+                else if (child) socket_core_put(child);
+                continue;
+            }
+            int32_t state = tcp_socket_connection_state(client);
+
+            if (!state) {
+                i++;
+                continue;
+            }
+            cring_remove(&s->pending, i, &child);
+            if (state > 0) {
+                child->pid = s->ownerSocket->pid;
+                socket_handle_t handle = socket_core_export_handle(child);
+                socket_core_put(child);
+                irq_restore(irq);
+                return handle;
+            }
+            tcp_socket_abort_pending(child);
+        }
+        irq_restore(irq);
+
         if (s->options.flags & SOCK_OPT_NONBLOCK) return NULL;
         if ((s->options.flags & SOCK_OPT_RECV_TIMEOUT) && s->options.recv_timeout_ms) {
             uint32_t elapsed = get_time() - start_ms;
@@ -602,6 +586,7 @@ ksocket_t* socket_accept_tcp(socket_impl_t sh) {
 int32_t socket_connect_tcp(socket_impl_t sh, const net_l4_endpoint* dst) {
     tcp_socket_t* s = (tcp_socket_t*)sh;
     if (!s) return SOCK_ERR_INVAL;
+    if (s->closed) return SOCK_ERR_STATE;
 
     netlog_socket_event_t ev = {0};
     ev.comp = NETLOG_COMP_TCP;
@@ -641,21 +626,21 @@ int32_t socket_connect_tcp(socket_impl_t sh, const net_l4_endpoint* dst) {
         if (!chosen_l3) return SOCK_ERR_NO_ROUTE;
 
         if (d.ver == IP_VER4) {
-            l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(chosen_l3);
+            l3_ipv4_interface_t* v4 = l3_v4(chosen_l3);
             if (!ipv4_l3_is_ready(v4)) return SOCK_ERR_SYS;
             uint32_t dip = 0;
             memcpy(&dip, d.ip, 4);
             if (ipv4_is_directed_broadcast(v4->ip, v4->mask, dip)) return SOCK_ERR_INVAL;
         } else if (d.ver == IP_VER6) {
-            l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(chosen_l3);
-            if (!ipv6_l3_is_tcp_usable(v6)) return SOCK_ERR_SYS;
+            l3_ipv6_interface_t* v6 = l3_v6(chosen_l3);
+            if (!ipv6_l3_is_ready(v6)) return SOCK_ERR_SYS;
         } else return SOCK_ERR_INVAL;
 
         bool ephemeral_allocated = false;
         if (s->localPort == 0) {
             if (!s->ownerSocket) return SOCK_ERR_SYS;
             socket_bind_token_t token = 0;
-            int32_t p = socket_bind_alloc_ephemeral_l3(s->ownerSocket, PROTO_TCP, chosen_l3, s->options.flags & SOCK_OPT_REUSEADDR, &s->bindSpec, &token);
+            int32_t p = socket_bind_alloc_ephemeral_l3(s->ownerSocket, PROTO_TCP, chosen_l3, s->options.flags & (SOCK_OPT_REUSEADDR | SOCK_OPT_BIND_NO_CARRIER), &s->bindSpec, &token);
             if (p < 0) return SOCK_ERR_NO_PORT;
             s->localPort = (uint16_t)p;
             s->bindToken = token;
@@ -686,6 +671,7 @@ int32_t socket_connect_tcp(socket_impl_t sh, const net_l4_endpoint* dst) {
     uint32_t timeout_ms = (s->options.flags & SOCK_OPT_SEND_TIMEOUT) ? s->options.send_timeout_ms : 0;
 
     while (1) {
+        if (s->closed || socket_core_is_closing(s->ownerSocket)) return SOCK_ERR_STATE;
         int32_t state = tcp_socket_connection_state(s);
         if (state > 0) break;
         if (state < 0) {
@@ -739,17 +725,24 @@ int64_t socket_send_tcp(socket_impl_t sh, const void* buf, uint64_t len) {
     uint32_t chunk = len > UINT32_MAX ? UINT32_MAX : (uint32_t)len;
     uint32_t start_ms = (uint32_t)get_time();
     while (1) {
-        s->flow.payload.ptr = (uintptr_t)buf;
-        s->flow.payload.size = chunk;
-        s->flow.flags = (1u << PSH_F) | (1u << ACK_F);
+        irq_flags_t irq = irq_save_disable();
+        if (s->closed || socket_core_is_closing(s->ownerSocket)) {
+            irq_restore(irq);
+            return SOCK_ERR_STATE;
+        }
+        tcp_data flow = s->flow;
+        irq_restore(irq);
+        flow.payload.ptr = (uintptr_t)buf;
+        flow.payload.size = chunk;
+        flow.flags = (1u << PSH_F) | (1u << ACK_F);
 
-        tcp_result_t res = tcp_flow_send(&s->flow);
+        tcp_result_t res = tcp_flow_send(&flow);
         if (res != TCP_OK && res != TCP_WOULDBLOCK) {
             if (res != TCP_INVALID) return SOCK_ERR_SYS;
             int32_t error = socket_core_take_error(s->ownerSocket);
             return error ? error : SOCK_ERR_STATE;
         }
-        if (s->flow.payload.size) return (int64_t)s->flow.payload.size;
+        if (flow.payload.size) return (int64_t)flow.payload.size;
         if (s->options.flags & SOCK_OPT_NONBLOCK) return SOCK_ERR_WOULDBLOCK;
 
         if ((s->options.flags & SOCK_OPT_SEND_TIMEOUT) && s->options.send_timeout_ms) {
@@ -778,15 +771,16 @@ int64_t socket_recv_tcp(socket_impl_t sh, void* buf, uint64_t len) {
 
     if (!buf || !len) return 0;
     int32_t connection_state = tcp_socket_connection_state(s);
-    if (connection_state < 0) {
+    if (connection_state < 0 && !tcp_flow_readable(&s->flow)) {
         int32_t error = socket_core_take_error(s->ownerSocket);
         return error ? error : 0;
     }
-    if (connection_state == 0 || !s->flow.flow_generation) return SOCK_ERR_WOULDBLOCK;
+    if ((connection_state == 0 && !s->connected) || !s->flow.flow_generation) return SOCK_ERR_WOULDBLOCK;
 
     //TODO add receive low water mark support when socket events exist
     uint32_t start_ms = (uint32_t)get_time();
     while (1) {
+        if (s->closed || socket_core_is_closing(s->ownerSocket)) return 0;
         uint32_t readable = tcp_flow_readable(&s->flow);
         bool closed = tcp_flow_recv_closed(&s->flow);
         if (readable || closed) {
@@ -821,13 +815,18 @@ int32_t socket_close_tcp(socket_impl_t sh) {
     if (!s) return SOCK_ERR_INVAL;
     if (s->closed) return SOCK_OK;
 
-    netlog_socket_event_t ev = {0};
-    ev.comp = NETLOG_COMP_TCP;
-    ev.action = NETLOG_ACT_CLOSE;
-    ev.pid = socket_core_pid(s->ownerSocket);
-    ev.local_port = s->localPort;
-    ev.remote_ep = s->remoteEP;
-    netlog_socket_event(&s->options, &ev);
+    irq_flags_t irq = irq_save_disable();
+    if (!s->close_logged) {
+        s->close_logged = true;
+        netlog_socket_event_t ev = {0};
+        ev.comp = NETLOG_COMP_TCP;
+        ev.action = NETLOG_ACT_CLOSE;
+        ev.pid = socket_core_pid(s->ownerSocket);
+        ev.local_port = s->localPort;
+        ev.remote_ep = s->remoteEP;
+        netlog_socket_event(&s->options, &ev);
+    }
+    irq_restore(irq);
 
     int32_t connection_state = tcp_socket_connection_state(s);
     bool linger = (s->options.flags & SOCK_OPT_LINGER) && s->options.linger.enabled;
@@ -837,7 +836,7 @@ int32_t socket_close_tcp(socket_impl_t sh) {
             if (linger && s->options.linger.timeout_ms == 0) tcp_flow_abort(&s->flow);
             else {
                 bool closed = tcp_flow_is_closed(&s->flow);
-                if (connection_state > 0 && !closed) {
+                if (connection_state > 0 && !closed && !s->linger_wait) {
                     tcp_result_t flush_rc = tcp_flow_flush(&s->flow);
                     if (flush_rc == TCP_OK || flush_rc == TCP_WOULDBLOCK) {
                         tcp_result_t close_rc = tcp_flow_close(&s->flow);
@@ -846,14 +845,18 @@ int32_t socket_close_tcp(socket_impl_t sh) {
                     closed = tcp_flow_is_closed(&s->flow);
                 }
 
-                if (linger && !closed) {
-                    if (s->options.flags & SOCK_OPT_NONBLOCK) return SOCK_ERR_WOULDBLOCK;
-                    uint32_t start_ms = get_time();
-                    while (!tcp_flow_is_closed(&s->flow)) {
-                        if (get_time() - start_ms >= s->options.linger.timeout_ms) break;
-                        msleep(5);
+                if (linger && !closed && s->ownerSocket->closing && s->ownerSocket->close_wait && !s->ownerSocket->owner_exit && !(s->options.flags & SOCK_OPT_NONBLOCK)) {
+                    tcp_flow_t* flow = tcp_flow_from_ctx(&s->flow);
+                    bool waiting = flow && flow->base.state != TCP_FIN_WAIT_2;
+                    if (flow) tcp_flow_put(flow);
+                    if (waiting) {
+                        uint64_t now = get_time();
+                        if (!s->linger_wait) {
+                            s->linger_wait = true;
+                            s->linger_start = now;
+                        }
+                        if (now - s->linger_start < s->options.linger.timeout_ms) return SOCK_ERR_WOULDBLOCK;
                     }
-                    closed = tcp_flow_is_closed(&s->flow);
                 }
 
                 if (closed) {
@@ -864,15 +867,17 @@ int32_t socket_close_tcp(socket_impl_t sh) {
         }
     }
 
-    irq_flags_t irq = irq_save_disable();
+    irq = irq_save_disable();
     CRingBuffer pending = s->pending;
     memset(&s->pending, 0, sizeof(s->pending));
+    bool listening = s->listening;
     s->listening = false;
+    if (listening) tcp_listener_retire(s->ownerSocket);
     irq_restore(irq);
     if (pending.buffer) {
-        for (uint32_t i = 0; i < cring_size(&pending); i++) {
-            ksocket_t** owner = (ksocket_t**)cring_at(&pending, i);
-            if (owner && *owner) tcp_socket_abort_pending(*owner);
+        ksocket_t* owner;
+        while (cring_pop(&pending, &owner)) {
+            if (owner) tcp_socket_abort_pending(owner);
         }
         release(pending.buffer);
     }
@@ -885,6 +890,27 @@ int32_t socket_close_tcp(socket_impl_t sh) {
     memset(&s->bindSpec, 0, sizeof(s->bindSpec));
     s->bindSpec.kind = BIND_ANY;
     s->bind_generation = 0;
+
+    //TODO https://www.rfc-editor.org/rfc/rfc9293.html 3.6.1, SHLD-3. should it reset if unread data is discarded?
+    tcp_flow_t* flow = tcp_flow_from_ctx(&s->flow);
+    if (flow) {
+        irq = irq_save_disable();
+        flow->base.owner_handle = 0;
+        flow->base.orphaned = 1;
+        if (flow->base.state == TCP_TIME_WAIT || flow->base.state == TCP_STATE_CLOSED) tcp_flow_release_closed(&s->flow);
+        else {
+            uint32_t n = 0;
+            if (flow->rx.rcv_buf && TCP_SEQ_GT(flow->rx.rcv_data_nxt, flow->rx.rcv_base)) n = flow->rx.rcv_data_nxt - flow->rx.rcv_base;
+            if (n){
+                uint32_t old_edge = flow->rx.rcv_adv_edge;
+                flow->rx.rcv_base += n;
+                tcp_update_adv_wnd(flow, 1);
+                if (TCP_SEQ_GT(flow->rx.rcv_adv_edge, old_edge)) tcp_send_ack_now(flow);
+            }
+        }
+        irq_restore(irq);
+        tcp_flow_put(flow);
+    }
     tcp_socket_reset_connection(s, false);
     s->closed = true;
     return SOCK_OK;
@@ -892,30 +918,30 @@ int32_t socket_close_tcp(socket_impl_t sh) {
 
 void socket_tcp_l3_deleted(socket_impl_t sh, l3_id_t l3_id) {
     tcp_socket_t *s = (tcp_socket_t*)sh;
-    if (!s || (s->bindSpec.kind != BIND_L3 && s->bindSpec.kind != BIND_IP) || s->bindSpec.l3_id != l3_id) return;
-    tcp_socket_reset_connection(s, true);
-    s->options.flags &= ~SOCK_OPT_LINGER;
-    socket_close_tcp(sh);
+    if (!s) return;
+    irq_flags_t irq = irq_save_disable();
+    if ((s->bindSpec.kind == BIND_L3 || s->bindSpec.kind == BIND_IP) && s->bindSpec.l3_id == l3_id) {
+        tcp_socket_reset_connection(s, true);
+        socket_close_tcp(sh);
+    }
+    irq_restore(irq);
 }
 
 void socket_tcp_l2_deleted(socket_impl_t sh, uint8_t ifindex, uint32_t generation) {
     tcp_socket_t *s = (tcp_socket_t*)sh;
-    if (!s || s->bindSpec.kind != BIND_L2 || s->bindSpec.ifindex != ifindex || s->bind_generation != generation) return;
-    tcp_socket_reset_connection(s, true);
-    s->options.flags &= ~SOCK_OPT_LINGER;
-    socket_close_tcp(sh);
+    if (!s) return;
+    irq_flags_t irq = irq_save_disable();
+    if (s->bindSpec.kind == BIND_L2 && s->bindSpec.ifindex == ifindex && s->bind_generation == generation) {
+        tcp_socket_reset_connection(s, true);
+        socket_close_tcp(sh);
+    }
+    irq_restore(irq);
 }
 
 void socket_destroy_tcp(socket_impl_t sh) {
     tcp_socket_t* s = (tcp_socket_t*)sh;
     if (!s) return;
-    int32_t rc = socket_close_tcp(s);
-    if (rc == SOCK_ERR_WOULDBLOCK) {
-        s->options.flags &= ~(SOCK_OPT_NONBLOCK | SOCK_OPT_LINGER);
-        memset(&s->options.linger, 0, sizeof(s->options.linger));
-        rc = socket_close_tcp(s);
-    }
-    if (rc != SOCK_OK) tcp_socket_reset_connection(s, true);
+    if (socket_close_tcp(s) != SOCK_OK) tcp_socket_reset_connection(s, true);
     release(s);
 }
 
@@ -929,45 +955,41 @@ int32_t tcp_accept_enqueue(ksocket_t* listener, ip_version_t ipver, l3_id_t l3_i
     if (!listener) return SOCK_ERR_STATE;
     tcp_socket_t* s = (tcp_socket_t*)socket_core_impl(listener);
     if (!s) return SOCK_ERR_STATE;
-    if (!s->listening || !s->localPort || s->localPort != dst_port || !s->pending.buffer) return SOCK_ERR_STATE;
+    irq_flags_t irq = irq_save_disable();
+    if (socket_core_is_closing(listener) || !s->listening || !s->localPort || s->localPort != dst_port || !s->pending.buffer) {
+        irq_restore(irq);
+        return SOCK_ERR_STATE;
+    }
 
-    for (uint32_t i = 0;;) {
-        irq_flags_t irq = irq_save_disable();
+    for (uint32_t i = 0; i < cring_size(&s->pending);) {
         ksocket_t** item = (ksocket_t**)cring_at(&s->pending, i);
         ksocket_t* owner = item ? *item : NULL;
-        if (owner) socket_core_ref(owner);
-        irq_restore(irq);
-
-        if (!owner) break;
-
-        tcp_socket_t* client = (tcp_socket_t*)socket_core_impl(owner);
-        if (client && client->flow.flow_generation) {
-            bool readable = tcp_flow_readable(&client->flow) != 0;
-            bool closed = tcp_flow_recv_closed(&client->flow);
-            if (!closed || readable) {
-                socket_core_put(owner);
-                i++;
-                continue;
-            }
+        tcp_socket_t* client = owner ? (tcp_socket_t*)socket_core_impl(owner) : NULL;
+        if (client && !socket_core_is_closing(owner) && tcp_socket_connection_state(client) >= 0) {
+            i++;
+            continue;
         }
 
-        ksocket_t* removed = tcp_socket_pop_pending_at(s, i, owner);
-        socket_core_put(owner);
-        if (!removed) continue;
-        tcp_socket_abort_pending(removed);
+        cring_remove(&s->pending, i, &owner);
+        tcp_socket_abort_pending(owner);
     }
-    if ((uint32_t)tcp_socket_backlog_len(s) >= cring_capacity(&s->pending)) {
+    if (cring_is_full(&s->pending)) {
         tcp_stats.acceptq_drop_full++;
+        irq_restore(irq);
         return SOCK_ERR_WOULDBLOCK;
     }
 
     ksocket_t* child_owner = NULL;
-    uint16_t owner_pid = socket_core_pid(s->ownerSocket);
-    if (!socket_core_alloc(PROTO_TCP, SOCKET_SPECIAL_NONE, owner_pid, &child_owner)) return SOCK_ERR_WOULDBLOCK;
+    if (!socket_core_alloc(SOCKET_KIND_TCP, PROTO_TCP, 0, &child_owner)) {
+        irq_restore(irq);
+        return SOCK_ERR_WOULDBLOCK;
+    }
 
     tcp_socket_t* child = (tcp_socket_t*)socket_tcp_create(child_owner, NULL);
     if (!child) {
-        socket_core_close_socket(child_owner);
+        socket_core_close_socket(child_owner, false);
+        socket_core_put(child_owner);
+        irq_restore(irq);
         return SOCK_ERR_WOULDBLOCK;
     }
     child->options = s->options;
@@ -983,41 +1005,36 @@ int32_t tcp_accept_enqueue(ksocket_t* listener, ip_version_t ipver, l3_id_t l3_i
 
     if (!tcp_get_ctx(dst_port, ipver, dst_ip_addr, child->remoteEP.ip, src_port, &child->flow)) {
         socket_destroy_tcp(child);
-        socket_core_close_socket(child_owner);
+        socket_core_close_socket(child_owner, false);
+        socket_core_put(child_owner);
+        irq_restore(irq);
         return SOCK_ERR_STATE;
     }
 
-    if (!socket_core_attach_impl(child_owner, child, socket_destroy_tcp, socket_close_tcp, socket_setopt_tcp, socket_getopt_tcp)) {
+    if (!socket_core_attach_impl(child_owner, child, socket_destroy_tcp, socket_close_tcp, socket_setopt_tcp, socket_getopt_tcp, SOCKET_TCP_SUPPORTED_OPTIONS)) {
         tcp_socket_reset_connection(child, false);
         socket_destroy_tcp(child);
-        socket_core_close_socket(child_owner);
+        socket_core_close_socket(child_owner, false);
+        socket_core_put(child_owner);
+        irq_restore(irq);
         return SOCK_ERR_STATE;
     }
 
     child->connected = true;
+    if (!cring_push(&s->pending, &child_owner)) {
+        tcp_socket_reset_connection(child, false);
+        socket_core_close_socket(child_owner, false);
+        socket_core_put(child_owner);
+        irq_restore(irq);
+        tcp_stats.acceptq_drop_full++;
+        return SOCK_ERR_WOULDBLOCK;
+    }
     tcp_flow_t* flow = tcp_flow_from_ctx(&child->flow);
     if (flow) {
         flow->base.owner_handle = socket_core_export_handle(child_owner);
         tcp_flow_put(flow);
     }
-    socket_core_ref(child_owner);
 
-    irq_flags_t irq = irq_save_disable();
-    if (!s->listening || !s->pending.buffer || !cring_capacity(&s->pending)) {
-        irq_restore(irq);
-        tcp_socket_reset_connection(child, false);
-        socket_core_close_socket(child_owner);
-        socket_core_put(child_owner);
-        return SOCK_ERR_STATE;
-    }
-    if (!cring_push(&s->pending, &child_owner)) {
-        irq_restore(irq);
-        tcp_socket_reset_connection(child, false);
-        socket_core_close_socket(child_owner);
-        socket_core_put(child_owner);
-        tcp_stats.acceptq_drop_full++;
-        return SOCK_ERR_WOULDBLOCK;
-    }
     irq_restore(irq);
     return SOCK_OK;
 }

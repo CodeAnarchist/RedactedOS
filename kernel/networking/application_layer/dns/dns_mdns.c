@@ -1,9 +1,11 @@
 #include "dns_mdns.h"
 #include "networking/internet_layer/ipv4_utils.h"
 #include "networking/internet_layer/ipv6_utils.h"
+#include "networking/internet_layer/ipv6_route.h"
 #include "networking/interface_manager.h"
 #include "std/memory.h"
 #include "networking/transport_layer/trans_utils.h"
+#include "syscalls/syscalls.h"
 
 #define MDNS_QUERY_TARGETS_MAX (MAX_L2_INTERFACES * 2)
 
@@ -16,26 +18,22 @@ static bool mdns_open_query_target(l3_id_t l3_id, mdns_query_target_t* target) {
     if (!l3_id || !target) return false;
 
     ip_version_t ver;
-    l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(l3_id);
-    if (ipv4_l3_is_ready(v4) && !v4->is_localhost) ver = IP_VER4;
-    else {
-        l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(l3_id);
+    if (l3_id <= MAX_IPV4_L3_INTERFACES){ 
+        l3_ipv4_interface_t* v4 = l3_v4(l3_id);
+        if (!ipv4_l3_is_ready(v4) || v4->is_localhost) return false;
+        ver = IP_VER4;
+    } else {
+        l3_ipv6_interface_t* v6 = l3_v6(l3_id);
         if (!ipv6_l3_is_ready(v6) || v6->is_localhost) return false;
         if (!ipv6_is_linklocal(v6->ip)) {
-            if (!v6->l2) return false;
-            for (uint8_t i = 0; i < MAX_IPV6_PER_INTERFACE; i++) {
-                l3_ipv6_interface_t* cand = v6->l2->l3_v6[i];
-                if (!ipv6_l3_is_ready(cand) || cand->is_localhost || !ipv6_is_linklocal(cand->ip)) continue;
-                v6 = cand;
-                break;
-            }
-            if (!ipv6_is_linklocal(v6->ip)) return false;
+            v6 = l2_ipv6_ready_linklocal(v6->l2);
+            if (!v6 || v6->is_localhost) return false;
             l3_id = v6->l3_id;
         }
         ver = IP_VER6;
     }
 
-    socket_handle_t sock = create_socket(PROTO_UDP, &(SocketOptions){.flags = SOCK_OPT_TTL | SOCK_OPT_NONBLOCK, .ttl = 255});
+    socket_handle_t sock = create_socket(SOCKET_KIND_UDP, PROTO_UDP, &(SocketOptions){.flags = SOCK_OPT_TTL | SOCK_OPT_MULTICAST_HOPS | SOCK_OPT_NONBLOCK, .multicast_hops = 255, .ttl = 255});
     if (!sock) return false;
 
     SockBindSpec spec = {.kind = BIND_L3, .ver = ver, .l3_id = l3_id};
@@ -74,28 +72,26 @@ dns_result_t mdns_query(l3_id_t l3_id, const char* name, dns_qtype_t qtype, uint
         uint8_t n_if = l2_interface_count();
         for (uint8_t i = 0; i < n_if && target_count < MDNS_QUERY_TARGETS_MAX; i++) {
             l2_interface_t* l2 = l2_interface_at(i);
-            if (!l2 || !l2->is_up) continue;
+            if (!l2_interface_is_operational(l2)) continue;
 
             for (uint8_t j = 0; j < MAX_IPV4_PER_INTERFACE; j++) {
                 l3_ipv4_interface_t* v4 = l2->l3_v4[j];
                 if (!ipv4_l3_is_ready(v4) || v4->is_localhost) continue;
-                if (mdns_open_query_target(v4->l3_id, &targets[target_count])) target_count++;
-                break;
+                if (mdns_open_query_target(v4->l3_id, &targets[target_count])) {
+                    target_count++;
+                    break;
+                }
             }
 
             if (target_count >= MDNS_QUERY_TARGETS_MAX) break;
-            for (uint8_t j = 0; j < MAX_IPV6_PER_INTERFACE; j++) {
-                l3_ipv6_interface_t* v6 = l2->l3_v6[j];
-                if (!ipv6_l3_is_ready(v6) || v6->is_localhost) continue;
-                if (mdns_open_query_target(v6->l3_id, &targets[target_count])) target_count++;
-                break;
-            }
+            l3_ipv6_interface_t* v6 = l2_ipv6_ready_linklocal(l2);
+            if (v6 && !v6->is_localhost && mdns_open_query_target(v6->l3_id, &targets[target_count])) target_count++;
         }
     }
     if (!target_count) return DNS_ERR_NO_DNS;
 
     bool sent_any = false;
-    for (uint32_t i = 0; i < target_count; i++) if (send_to_socket(targets[i].sock, &targets[i].dst, request_buffer, request_len) >= 0) sent_any = true;
+    for (uint32_t i = 0; i < target_count; i++) if (send_to_socket(targets[i].sock, &targets[i].dst, request_buffer, request_len) == request_len) sent_any = true;
     if (!sent_any) {
         for (uint32_t i = 0; i < target_count; i++) close_socket(targets[i].sock);
         return DNS_ERR_SEND;
@@ -103,28 +99,46 @@ dns_result_t mdns_query(l3_id_t l3_id, const char* name, dns_qtype_t qtype, uint
 
     uint32_t found = 0;
     bool matched = false;
-    uint32_t waited_ms = 0;
-    while (waited_ms < timeout_ms) {
-        for (uint32_t t = 0; t < target_count; t++) {
-            for (uint32_t rx = 0; rx < 16; rx++) {
+    uint64_t start = get_time();
+    while (get_time() - start < timeout_ms) {
+        for (uint32_t t = 0; t < target_count && get_time() - start < timeout_ms; t++) {
+            for (uint32_t rx = 0; rx < 16 && get_time() - start < timeout_ms; rx++) {
                 uint8_t response_buffer[1024];
                 net_l4_endpoint source;
                 int64_t received = receive_from_socket(targets[t].sock, response_buffer, sizeof(response_buffer), &source);
                 if (received == SOCK_ERR_WOULDBLOCK) break;
                 if (received <= 0) break;
-                if (source.port != DNS_MDNS_PORT) continue;
+                if (source.port != DNS_MDNS_PORT || source.ver != targets[t].dst.ver) continue;
 
                 bool source_on_l3 = false;
                 if (source.ver == IP_VER4) {
-                    l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(targets[t].l3_id);
-                    if (ipv4_l3_is_ready(v4) && v4->mask) {
-                        uint32_t ip = 0;
-                        memcpy(&ip, source.ip, 4);
-                        source_on_l3 = ipv4_same_subnet(v4->ip, ip, v4->mask);
+                    l3_ipv4_interface_t* v4 = l3_v4(targets[t].l3_id);
+                    if (!ipv4_l3_is_ready(v4)) continue;
+                    uint32_t ip;
+                    memcpy(&ip, source.ip, 4);
+                    if (ipv4_is_unspecified(ip) || ipv4_is_loopback(ip) || ipv4_is_multicast(ip) || ipv4_is_limited_broadcast(ip)) continue;
+                    for (uint8_t j = 0; j < MAX_IPV4_PER_INTERFACE; j++){
+                        l3_ipv4_interface_t* cand = v4->l2->l3_v4[j];
+                        if (!ipv4_l3_is_ready(cand) || !cand->mask) continue;
+                        if (!ipv4_same_subnet(cand->ip, ip, cand->mask)) continue;
+                        if (cand->mask < 0xFFFFFFFE && ipv4_is_broadcast_address(ip, cand->mask)) continue;
+                        source_on_l3 = true;
+                        break;
                     }
                 } else if (source.ver == IP_VER6) {
-                    l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(targets[t].l3_id);
-                    if (ipv6_l3_is_ready(v6)) source_on_l3 = ipv6_is_linklocal(source.ip) || (v6->prefix_len && ipv6_common_prefix_len(v6->ip, source.ip) >= v6->prefix_len);
+                    l3_ipv6_interface_t* v6 = l3_v6(targets[t].l3_id);
+                    if (!ipv6_l3_is_ready(v6)) continue;
+                    if (ipv6_is_unspecified(source.ip) || ipv6_is_loopback(source.ip) || ipv6_is_multicast(source.ip)) continue;
+                    source_on_l3 = ipv6_is_linklocal(source.ip);
+                    for (uint8_t j = 0; !source_on_l3 && j < MAX_IPV6_PER_INTERFACE; j++) {
+                        l3_ipv6_interface_t* cand = v6->l2->l3_v6[j];
+                        if (!ipv6_l3_is_ready(cand)) continue;
+                        ipv6_tx_plan_t plan = {.l3_id = cand->l3_id,.l3_epoch = cand->epoch};
+                        ipv6_cpy(plan.src_ip, cand->ip);
+                        if (!ipv6_tx_plan_onlink(&plan, source.ip)) continue;
+                        source_on_l3 = true;
+                        break;
+                    }
                 }
 
                 if (!source_on_l3) continue;
@@ -154,8 +168,10 @@ dns_result_t mdns_query(l3_id_t l3_id, const char* name, dns_qtype_t qtype, uint
         }
 
         if (max_records && found >= max_records) break;
-        msleep(20);
-        waited_ms += 20;
+        uint64_t elapsed = get_time() - start;
+        if (elapsed >= timeout_ms) break;
+        uint64_t remaining = timeout_ms - elapsed;
+        msleep(remaining > 20 ? 20 : remaining);
     }
 
     for (uint32_t i = 0; i < target_count; i++) close_socket(targets[i].sock);

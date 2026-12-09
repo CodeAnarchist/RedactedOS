@@ -9,6 +9,7 @@
 #include "networking/internet_layer/ipv4_utils.h"
 #include "networking/internet_layer/ipv6.h"
 #include "networking/internet_layer/ipv6_utils.h"
+#include "networking/internet_layer/icmpv6.h"
 #include "networking/link_layer/eth.h"
 #include "networking/transport_layer/trans_utils.h"
 #include "networking/transport_layer/socket_bind.h"
@@ -78,10 +79,10 @@ static bool raw_source_valid(const SockBindSpec *spec, uint32_t generation) {
     }
     if (spec->kind != BIND_L3 && spec->kind != BIND_IP) return false;
     if (spec->ver == IP_VER6) {
-        l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(spec->l3_id);
+        l3_ipv6_interface_t* v6 = l3_v6(spec->l3_id);
         return v6 && v6->generation == generation;
     }
-    l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(spec->l3_id);
+    l3_ipv4_interface_t* v4 = l3_v4(spec->l3_id);
     return v4 && v4->generation == generation;
 }
 
@@ -107,13 +108,19 @@ static bool raw_enqueue(raw_socket_t* s, const net_l4_endpoint* src, const SockB
 
     irq_flags_t irq = irq_save_disable();
     bool source_valid = raw_source_valid(rx_spec, generation);
-    if (!source_valid || socket_core_is_closing(s->ownerSocket) || (s->bound && !s->bind_generation) || s->rx_bytes > RAW_RX_MAX_BYTES - len) {
+    if (!source_valid || socket_core_is_closing(s->ownerSocket) || (s->bound && !s->bind_generation)) {
+        irq_restore(irq);
+        return false;
+    }
+    if (s->rx_bytes > RAW_RX_MAX_BYTES - len) {
+        s->ownerSocket->statistics.bytes_dropped += len;
         irq_restore(irq);
         return false;
     }
 
     raw_rx_entry_t* entry = (raw_rx_entry_t*)cring_push_slot(&s->rx);
     if (!entry) {
+        s->ownerSocket->statistics.bytes_dropped += len;
         irq_restore(irq);
         return false;
     }
@@ -124,25 +131,24 @@ static bool raw_enqueue(raw_socket_t* s, const net_l4_endpoint* src, const SockB
     entry->src = *src;
     entry->rx_spec = *rx_spec;
     s->rx_bytes += len;
+    s->ownerSocket->statistics.received_packets++;
     irq_restore(irq);
     return true;
 }
 
 socket_impl_t socket_raw_create(ksocket_t* owner, const SocketOptions* extra) {
-    if (!owner || socket_core_special_kind(owner) != SOCKET_SPECIAL_RAW) return NULL;
+    if (!owner || socket_core_kind(owner) != SOCKET_KIND_RAW) return NULL;
     protocol_t proto = socket_core_protocol(owner);
     if (proto != PROTO_ICMP && proto != PROTO_IGMP && proto != PROTO_ICMPV6) return NULL;
     //TODO add ESP/AH sock if needed
 
-    SockOptFlags supported = SOCK_OPT_RECV_TIMEOUT | SOCK_OPT_DEBUG | SOCK_OPT_DONTFRAG | SOCK_OPT_TTL | SOCK_OPT_FILTER | SOCK_OPT_SPECIAL | SOCK_OPT_NONBLOCK | SOCK_OPT_DONTROUTE;
+    SockOptFlags supported = SOCKET_RAW_SUPPORTED_OPTIONS;
     if (extra && (extra->flags & ~supported)) return NULL;
 
     raw_socket_t* s = (raw_socket_t*)zalloc(sizeof(raw_socket_t));
     if (!s) return NULL;
 
     s->ownerSocket = owner;
-    s->options.flags = SOCK_OPT_SPECIAL;
-    s->options.special_kind = SOCKET_SPECIAL_RAW;
     s->bind_spec.kind = BIND_ANY;
     s->last_rx_spec.kind = BIND_ANY;
     cring_init(&s->rx, s->rx_entries, RAW_RX_RING_CAP, sizeof(raw_rx_entry_t));
@@ -157,13 +163,21 @@ socket_impl_t socket_raw_create(ksocket_t* owner, const SocketOptions* extra) {
                 release(s);
                 return NULL;
             }
-            s->options.flags |= SOCK_OPT_DEBUG;
+            if (extra->debug_level != SOCK_DBG_OFF) s->options.flags |= SOCK_OPT_DEBUG;
             s->options.debug_level = extra->debug_level;
         }
 
         if (extra->flags & SOCK_OPT_DONTFRAG) s->options.flags |= SOCK_OPT_DONTFRAG;
         if (extra->flags & SOCK_OPT_NONBLOCK) s->options.flags |= SOCK_OPT_NONBLOCK;
         if (extra->flags & SOCK_OPT_DONTROUTE) s->options.flags |= SOCK_OPT_DONTROUTE;
+        if (extra->flags & SOCK_OPT_MULTICAST_LOOP) {
+            s->options.flags |= SOCK_OPT_MULTICAST_LOOP;
+            s->options.multicast_loop = extra->multicast_loop != 0;
+        }
+        if (extra->flags & SOCK_OPT_MULTICAST_HOPS) {
+            s->options.flags |= SOCK_OPT_MULTICAST_HOPS;
+            s->options.multicast_hops = extra->multicast_hops;
+        }
         if ((extra->flags & SOCK_OPT_TTL) && extra->ttl) {
             s->options.flags |= SOCK_OPT_TTL;
             s->options.ttl = extra->ttl;
@@ -197,9 +211,10 @@ void socket_destroy_raw(socket_impl_t sh) {
 
     socket_close_raw(s);
 
-    for (uint32_t i = 0; i < cring_size(&s->rx); i++) {
-        raw_rx_entry_t* entry = (raw_rx_entry_t*)cring_at(&s->rx, i);
-        if (entry && entry->pkt) netpkt_unref(entry->pkt);
+    raw_rx_entry_t* entry;
+    while ((entry = (raw_rx_entry_t*)cring_front(&s->rx))) {
+        if (entry->pkt) netpkt_unref(entry->pkt);
+        cring_drop(&s->rx);
     }
     release(s);
 }
@@ -233,14 +248,13 @@ int32_t socket_setopt_raw(socket_impl_t sh, SockOptFlags opt, const void* value,
         case SOCK_OPT_DEBUG:
         case SOCK_OPT_DONTFRAG:
         case SOCK_OPT_TTL:
+        case SOCK_OPT_MULTICAST_LOOP:
+        case SOCK_OPT_MULTICAST_HOPS:
         case SOCK_OPT_NONBLOCK:
         case SOCK_OPT_DONTROUTE:
             return socket_common_options_set(&s->options, opt, value, len);
         case SOCK_OPT_FILTER:
             return raw_set_filter(s, value, len);
-        case SOCK_OPT_BUF_SIZE:
-        case SOCK_OPT_SPECIAL:
-            return SOCK_ERR_UNSUP;
         default:
             return SOCK_ERR_INVAL;
     }
@@ -274,42 +288,17 @@ int32_t socket_getopt_raw(socket_impl_t sh, int32_t opt, void* value, uint32_t* 
         case SOCK_GET_RECV_QUEUED:
             v = s->rx_bytes;
             break;
-        case SOCK_GET_LISTENING:
-        case SOCK_GET_LOCAL_PORT:
-        case SOCK_GET_SEND_QUEUED:
-        case SOCK_GET_OPT_KEEPALIVE:
-        case SOCK_GET_OPT_TCP_NO_DELAY:
-        case SOCK_GET_OPT_SEND_BUF_SIZE:
-        case SOCK_GET_TCP_CWND:
-        case SOCK_GET_TCP_SSTHRESH:
-        case SOCK_GET_TCP_RTO_MS:
-        case SOCK_GET_IP_PATH_MTU:
-        case SOCK_GET_OPT_TCP_KEEPIDLE:
-        case SOCK_GET_OPT_TCP_KEEPINTVL:
-        case SOCK_GET_OPT_TCP_KEEPCNT:
-        case SOCK_GET_OPT_TCP_USER_TIMEOUT:
-        case SOCK_GET_OPT_TCP_QUICKACK:
-        case SOCK_GET_OPT_TCP_CORK:
-        case SOCK_GET_TCP_STATE:
-        case SOCK_GET_TCP_MSS:
-        case SOCK_GET_TCP_RTT_MS:
-        case SOCK_GET_TCP_RETRANSMITS:
-        case SOCK_GET_TCP_URGENT_REMAINING:
-        case SOCK_GET_MCAST_GROUPS:
-            return SOCK_ERR_UNSUP;
         case SOCK_GET_OPT_RECV_TIMEOUT:
         case SOCK_GET_OPT_DEBUG:
         case SOCK_GET_OPT_DONTFRAG:
         case SOCK_GET_OPT_TTL:
+        case SOCK_GET_OPT_MULTICAST_LOOP:
+        case SOCK_GET_OPT_MULTICAST_HOPS:
         case SOCK_GET_OPT_NONBLOCK:
         case SOCK_GET_OPT_DONTROUTE:
             return socket_common_options_get(&s->options, opt, value, len);
-        case SOCK_GET_OPT_SEND_TIMEOUT:
-        case SOCK_GET_OPT_BUF_SIZE:
-        case SOCK_GET_OPT_BROADCAST_ALLOWED:
-            return SOCK_ERR_UNSUP;
         default:
-            return SOCK_ERR_INVAL;
+            return SOCK_ERR_UNSUP;
     }
 
     return socket_common_get_value(&v, sizeof(v), value, len);
@@ -319,38 +308,53 @@ int32_t socket_bind_raw(socket_impl_t sh, const SockBindSpec* spec) {
     raw_socket_t* s = (raw_socket_t*)sh;
     if (!s || !spec) return SOCK_ERR_INVAL;
 
+    irq_flags_t irq = irq_save_disable();
+    if (socket_core_is_closing(s->ownerSocket)) {
+        irq_restore(irq);
+        return SOCK_ERR_STATE;
+    }
+
     protocol_t proto = socket_core_protocol(s->ownerSocket);
-    SockBindSpec next;
-    memset(&next, 0, sizeof(next));
+    SockBindSpec next = {0};
+    uint32_t generation = 0;
 
     if (spec->kind == BIND_ANY || ((proto == PROTO_ICMP || proto == PROTO_IGMP) && spec->kind == BIND_ANY4) || (proto == PROTO_ICMPV6 && spec->kind == BIND_ANY6)) {
         next.kind = BIND_ANY;
-        s->bind_spec = next;
-        s->bind_generation = 0;
-        s->bound = false;
-        memset(&s->last_rx_spec, 0, sizeof(s->last_rx_spec));
-        s->last_rx_spec.kind = BIND_ANY;
-        return SOCK_OK;
-    }
-    uint32_t generation = 0;
-    if (spec->kind == BIND_L2) {
+    } else if (spec->kind == BIND_L2) {
+        ip_version_t ver = proto == PROTO_ICMPV6 ? IP_VER6 : IP_VER4;
+        if (spec->ver && spec->ver != ver) {
+            irq_restore(irq);
+            return SOCK_ERR_INVAL;
+        }
         l2_interface_t* l2 = l2_interface_find_by_index(spec->ifindex);
-        if (!l2) return SOCK_ERR_INVAL;
+        if (!l2) {
+            irq_restore(irq);
+            return SOCK_ERR_INVAL;
+        }
         next.kind = BIND_L2;
         next.ifindex = spec->ifindex;
         generation = l2->generation;
     } else if (spec->kind == BIND_L3) {
         if (proto == PROTO_ICMP || proto == PROTO_IGMP) {
-            l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(spec->l3_id);
-            if (!v4) return SOCK_ERR_INVAL;
+            l3_ipv4_interface_t* v4 = l3_v4(spec->l3_id);
+            if (!v4) {
+                irq_restore(irq);
+                return SOCK_ERR_INVAL;
+            }
             next.ver = IP_VER4; 
             generation = v4->generation;
         } else if (proto == PROTO_ICMPV6) {
-            l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(spec->l3_id);
-            if (!v6) return SOCK_ERR_INVAL;
+            l3_ipv6_interface_t* v6 = l3_v6(spec->l3_id);
+            if (!v6) {
+                irq_restore(irq);
+                return SOCK_ERR_INVAL;
+            }
             next.ver = IP_VER6; 
             generation = v6->generation;
-        } else return SOCK_ERR_PROTO;
+        } else {
+            irq_restore(irq);
+            return SOCK_ERR_PROTO;
+        }
         next.kind = BIND_L3;
         next.l3_id = spec->l3_id;
     } else if (spec->kind == BIND_IP) {
@@ -358,7 +362,10 @@ int32_t socket_bind_raw(socket_impl_t sh, const SockBindSpec* spec) {
             uint32_t ip = 0;
             memcpy(&ip, spec->ip, sizeof(ip));
             l3_ipv4_interface_t* v4 = l3_ipv4_find_by_ip(ip);
-            if (!v4) return SOCK_ERR_INVAL;
+            if (!v4) {
+                irq_restore(irq);
+                return SOCK_ERR_INVAL;
+            }
             next.kind = BIND_IP;
             next.ver = IP_VER4;
             next.l3_id = v4->l3_id;
@@ -366,20 +373,30 @@ int32_t socket_bind_raw(socket_impl_t sh, const SockBindSpec* spec) {
             generation = v4->generation;
         } else if (proto == PROTO_ICMPV6 && spec->ver == IP_VER6) {
             l3_ipv6_interface_t* v6 = l3_ipv6_find_by_ip(spec->ip);
-            if (!v6) return SOCK_ERR_INVAL;
+            if (!v6) {
+                irq_restore(irq);
+                return SOCK_ERR_INVAL;
+            }
             next.kind = BIND_IP;
             next.ver = IP_VER6;
             next.l3_id = v6->l3_id;
             ipv6_cpy(next.ip, spec->ip);
             generation = v6->generation;
-        } else return SOCK_ERR_INVAL;
-    } else return SOCK_ERR_INVAL;
+        } else {
+            irq_restore(irq);
+            return SOCK_ERR_INVAL;
+        }
+    } else {
+        irq_restore(irq);
+        return SOCK_ERR_INVAL;
+    }
 
     s->bind_spec = next;
     s->bind_generation = generation;
-    s->bound = true;
+    s->bound = next.kind != BIND_ANY;
     memset(&s->last_rx_spec, 0, sizeof(s->last_rx_spec));
     s->last_rx_spec.kind = BIND_ANY;
+    irq_restore(irq);
     return SOCK_OK;
 }
 
@@ -405,7 +422,7 @@ int64_t socket_send_raw(socket_impl_t sh, const void* buf, uint64_t len) {
 
 int64_t socket_sendto_raw(socket_impl_t sh, const net_l4_endpoint* dst, const void* buf, uint64_t len) {
     raw_socket_t* s = (raw_socket_t*)sh;
-    if (!s || !dst || (!buf && len) || !len || len > NETPKT_MAX_ALLOC) return SOCK_ERR_INVAL;
+    if (!s || !dst || (!buf && len) || !len || len > UINT16_MAX) return SOCK_ERR_INVAL;
 
     protocol_t proto = socket_core_protocol(s->ownerSocket);
     if (((proto == PROTO_ICMP || proto == PROTO_IGMP) && dst->ver != IP_VER4) || (proto == PROTO_ICMPV6 && dst->ver != IP_VER6)) return SOCK_ERR_INVAL;
@@ -419,16 +436,20 @@ int64_t socket_sendto_raw(socket_impl_t sh, const net_l4_endpoint* dst, const vo
         if (!generation || generation != s->bind_generation) return SOCK_ERR_NOT_FOUND;
     }
 
-    ip_tx_opts_t tx;
-    ip_tx_opts_t* txp = NULL;
+    ip_tx_opts_t tx = {0};
+    tx.has_multicast_loop = true;
+    tx.multicast_loop = !(s->options.flags & SOCK_OPT_MULTICAST_LOOP) || s->options.multicast_loop;
+    if (s->options.flags & SOCK_OPT_MULTICAST_HOPS) {
+        tx.has_multicast_hops = true;
+        tx.multicast_hops = s->options.multicast_hops;
+    }
     if (s->bound && s->bind_spec.kind == BIND_L2) {
         tx.scope = IP_TX_BOUND_L2;
         tx.target.ifindex = s->bind_spec.ifindex;
-        txp = &tx;
     } else if (s->bound && (s->bind_spec.kind == BIND_L3 || s->bind_spec.kind == BIND_IP)) {
         tx.scope = IP_TX_BOUND_L3;
         tx.target.l3_id = s->bind_spec.l3_id;
-        txp = &tx;
+        tx.l3_generation = s->bind_generation;
     }
 
     uint32_t headroom = (uint32_t)sizeof(eth_hdr_t) + ((proto == PROTO_ICMP || proto == PROTO_IGMP) ? (uint32_t)sizeof(ipv4_hdr_t) : (uint32_t)sizeof(ipv6_hdr_t));
@@ -443,12 +464,14 @@ int64_t socket_sendto_raw(socket_impl_t sh, const net_l4_endpoint* dst, const vo
     memcpy(p, buf, (uint32_t)len);
 
     uint8_t ttl = (s->options.flags & SOCK_OPT_TTL) ? s->options.ttl : 0;
-    uint8_t dontfrag = (s->options.flags & SOCK_OPT_DONTFRAG) ? 1 : 0;
+    uint8_t dontfrag = (s->options.flags & SOCK_OPT_DONTFRAG) != 0;
+    uint8_t dontroute = (s->options.flags & SOCK_OPT_DONTROUTE) != 0;
 
     if (proto == PROTO_ICMP || proto == PROTO_IGMP) {
         uint32_t dst_ip = 0;
         memcpy(&dst_ip, dst->ip, sizeof(dst_ip));
-        if (s->options.flags & SOCK_OPT_DONTROUTE) {
+        if (ipv4_is_multicast(dst_ip)) ttl = 0;
+        if (dontroute) {
             ipv4_tx_plan_t plan;
             if (!socket_bind_build_ipv4_tx_plan(&s->bind_spec, s->bound, dst_ip, &plan) || !ipv4_tx_plan_onlink(&plan, dst_ip)) {
                 netpkt_unref(pkt);
@@ -456,34 +479,43 @@ int64_t socket_sendto_raw(socket_impl_t sh, const net_l4_endpoint* dst, const vo
             }
             tx.scope = IP_TX_BOUND_L3;
             tx.target.l3_id = plan.l3_id;
-            txp = &tx;
         }
-        return ipv4_send_packet(dst_ip, (uint8_t)proto, pkt, txp, ttl, dontfrag, (s->options.flags & SOCK_OPT_DONTROUTE) ? 1 : 0) ? (int64_t)len : SOCK_ERR_SYS;
+        return ipv4_send_packet(dst_ip, (uint8_t)proto, pkt, &tx, ttl, dontfrag, dontroute) ? (int64_t)len : SOCK_ERR_SYS;
     }
 
     ipv6_tx_plan_t plan;
-    if (!ipv6_build_tx_plan(dst->ip, txp, &plan)) {
+    if (!ipv6_build_tx_plan(dst->ip, &tx, &plan)) {
         netpkt_unref(pkt);
-        return (s->options.flags & SOCK_OPT_DONTROUTE) ? SOCK_ERR_NO_ROUTE : SOCK_ERR_SYS;
+        return dontroute ? SOCK_ERR_NO_ROUTE : SOCK_ERR_SYS;
     }
 
-    if (s->options.flags & SOCK_OPT_DONTROUTE){
-        if (!ipv6_tx_plan_onlink(&plan, dst->ip)) {
-            netpkt_unref(pkt);
-            return SOCK_ERR_NO_ROUTE;
-        }
-        tx.scope = IP_TX_BOUND_L3;
-        tx.target.l3_id = plan.l3_id;
-        txp = &tx;
+    if (dontroute && !ipv6_tx_plan_onlink(&plan, dst->ip)) {
+        netpkt_unref(pkt);
+        return SOCK_ERR_NO_ROUTE;
     }
 
-    if (len >= 4) {
-        memset((uint8_t*)p + 2, 0, sizeof(uint16_t));
-        uint16_t sum = bswap16(checksum16_pipv6(plan.src_ip, dst->ip, PROTO_ICMPV6, p, (uint32_t)len));
-        memcpy((uint8_t*)p + 2, &sum, sizeof(sum));
+    irq_flags_t irq = irq_save_disable();
+    uint32_t generation = l3_generation(plan.l3_id);
+    if (!generation || !ipv6_tx_plan_valid(&plan) || (tx.l3_generation && tx.l3_generation != generation)) {
+        irq_restore(irq);
+        netpkt_unref(pkt);
+        return SOCK_ERR_NO_ROUTE;
+    }
+    tx.scope = IP_TX_BOUND_L3;
+    tx.target.l3_id = plan.l3_id;
+    tx.l3_generation = generation;
+    irq_restore(irq);
+
+    if (len >= sizeof(icmpv6_hdr_t)) {
+        wr_be16((uint8_t*)p + offsetof(icmpv6_hdr_t, checksum), 0);
+        uint16_t checksum = checksum16_pipv6(plan.src_ip, dst->ip, PROTO_ICMPV6, p, (uint32_t)len);
+        wr_be16((uint8_t*)p + offsetof(icmpv6_hdr_t, checksum), checksum);
     }
 
-    return ipv6_send_packet(dst->ip, PROTO_ICMPV6, pkt, txp, ttl ? ttl : 64, dontfrag, (s->options.flags & SOCK_OPT_DONTROUTE) ? 1 : 0) ? (int64_t)len : SOCK_ERR_SYS;
+    if (ipv6_is_multicast(dst->ip)) ttl = 0;
+    else if (!ttl) ttl = 64;
+
+    return ipv6_send_packet(dst->ip, PROTO_ICMPV6, pkt, &tx, ttl, dontfrag, dontroute) ? (int64_t)len : SOCK_ERR_SYS;
 }
 
 int64_t socket_recv_raw(socket_impl_t sh, void* buf, uint64_t len, net_l4_endpoint* out_src) {
@@ -632,12 +664,12 @@ bool socket_raw_input_v4(protocol_t protocol, uint8_t ifindex, uint32_t src, uin
             if (!l2 || l2->generation != s->bind_generation || s->bind_spec.ifindex != ifindex) continue;
         }
         if (s->bound && s->bind_spec.kind == BIND_L3) {
-            l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(s->bind_spec.l3_id);
+            l3_ipv4_interface_t* v4 = l3_v4(s->bind_spec.l3_id);
             if (!v4 || v4->generation != s->bind_generation || !v4->l2 || v4->l2->ifindex != ifindex) continue;
             if (!ipv4_is_multicast(dst) && dst != IPV4_LIMITED_BROADCAST && (!v4->mask || ipv4_broadcast_calc(v4->ip, v4->mask) != dst) && v4->ip != dst) continue;
         }
         if (s->bound && s->bind_spec.kind == BIND_IP) {
-            l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(s->bind_spec.l3_id);
+            l3_ipv4_interface_t* v4 = l3_v4(s->bind_spec.l3_id);
             if (!v4 || v4->generation != s->bind_generation) continue;
             uint32_t local = 0;
             memcpy(&local, s->bind_spec.ip, sizeof(local));
@@ -697,12 +729,12 @@ bool socket_raw_input_v6(uint8_t ifindex, const uint8_t src[16], const uint8_t d
             if (!l2 || l2->generation != s->bind_generation || s->bind_spec.ifindex != ifindex) continue;
         }
         if (s->bound && s->bind_spec.kind == BIND_L3) {
-            l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(s->bind_spec.l3_id);
+            l3_ipv6_interface_t* v6 = l3_v6(s->bind_spec.l3_id);
             if (!v6 || v6->generation != s->bind_generation || !v6->l2 || v6->l2->ifindex != ifindex) continue;
             if (!ipv6_is_multicast(dst) && ipv6_cmp(v6->ip, dst) != 0) continue;
         }
         if (s->bound && s->bind_spec.kind == BIND_IP) {
-            l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(s->bind_spec.l3_id);
+            l3_ipv6_interface_t* v6 = l3_v6(s->bind_spec.l3_id);
             if (!v6 || v6->generation != s->bind_generation || ipv6_cmp(s->bind_spec.ip, dst) != 0) continue;
         }
         socket_core_ref(s->ownerSocket);

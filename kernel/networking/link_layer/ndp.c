@@ -367,16 +367,7 @@ static void apply_ra_policy(uint32_t now_ms, l2_interface_t* l2) {
     if (!ifx || ifx > MAX_L2_INTERFACES) return;
     ndp_table_impl_t* t = (ndp_table_impl_t*)l2->nd_table;
 
-    int has_lla_ok = 0;
-    for (int i = 0; i < MAX_IPV6_PER_INTERFACE; i++) {
-        l3_ipv6_interface_t* v6 = l2->l3_v6[i];
-        if (!ipv6_l3_is_ready(v6)) continue;
-        if (!ipv6_is_linklocal(v6->ip)) continue;
-        has_lla_ok = 1;
-        break;
-    }
-
-    if (!has_lla_ok) return;
+    if (!l2_ipv6_ready_linklocal(l2)) return;
 
     uint8_t default_router[16] = {0};
     (void)ndp_select_default_router(t, NULL, default_router);
@@ -468,7 +459,7 @@ static void ndp_on_ra(uint8_t ifindex, const uint8_t prefix[16], uint8_t prefix_
         if (!(v6->cfg & (IPV6_CFG_SLAAC | IPV6_CFG_DHCPV6))) continue;
 
         if (!ipv6_is_unspecified(v6->prefix)) {
-            if (ipv6_common_prefix_len(v6->prefix, prefix) >= 64) {
+            if (ipv6_prefix_matches(v6->prefix, prefix, 64)) {
                 slot = v6;
                 break;
             }
@@ -479,7 +470,7 @@ static void ndp_on_ra(uint8_t ifindex, const uint8_t prefix[16], uint8_t prefix_
             }
 
             if (!ipv6_is_unspecified(v6->ip) && !ipv6_is_multicast(v6->ip) && !ipv6_is_linklocal(v6->ip)) {
-                if (ipv6_common_prefix_len(v6->ip, prefix) >= 64) {
+                if (ipv6_prefix_matches(v6->ip, prefix, 64)) {
                     slot = v6;
                     break;
                 }
@@ -497,7 +488,7 @@ static void ndp_on_ra(uint8_t ifindex, const uint8_t prefix[16], uint8_t prefix_
         l3_id_t id = l3_ipv6_add_to_interface(ifindex, ph, 64, (const uint8_t[16]){0}, cfg, IPV6_ADDRK_GLOBAL);
         if (!id) return;
 
-        slot = l3_ipv6_find_by_id(id);
+        slot = l3_v6(id);
         if (!slot) return;
     }
 
@@ -673,6 +664,17 @@ bool ndp_table_get_for_l2(uint8_t ifindex, const uint8_t ip[16], uint8_t mac_out
     return false;
 }
 
+bool ndp_table_contains_for_l2(uint8_t ifindex, const uint8_t ip[16]) {
+    l2_interface_t* l2 = l2_interface_find_by_index(ifindex);
+    ndp_table_impl_t* t = l2 ? (ndp_table_impl_t*)l2->nd_table : NULL;
+    if (!t || !ip) return false;
+    for (int i = 0; i < NDP_TABLE_MAX; i++) {
+        ndp_entry_t* e = &t->entries[i];
+        if (e->state != NDP_STATE_UNUSED && ipv6_cmp(e->ip, ip) == 0) return true;
+    }
+    return false;
+}
+
 bool ndp_table_delete_for_l2(uint8_t ifindex, const uint8_t ip[16]) {
     l2_interface_t* l2 = l2_interface_find_by_index(ifindex);
     ndp_table_impl_t* t = l2 ? (ndp_table_impl_t*)l2->nd_table : NULL;
@@ -737,10 +739,10 @@ static bool ndp_send_na_on(uint8_t ifindex, const uint8_t dst_ip[16], const uint
     return icmpv6_send_on_l2(ifindex, dst_ip, src_ip, dst_mac, buf, plen, 255);
 }
 
-static void ndp_send_ns_on(uint8_t ifindex, const uint8_t target_ip[16], const uint8_t src_ip[16], const uint8_t unicast_mac[6]) {
+static bool ndp_send_ns_on(uint8_t ifindex, const uint8_t target_ip[16], const uint8_t src_ip[16], const uint8_t unicast_mac[6]) {
     bool dad = ipv6_is_unspecified(src_ip);
     const uint8_t* mac = dad ? NULL : network_get_mac(ifindex);
-    if (!dad && !mac) return;
+    if (!dad && !mac) return false;
 
     uint32_t plen = (uint32_t)sizeof(icmpv6_ns_t) + (mac ? (uint32_t)sizeof(icmpv6_opt_lladdr_t) : 0u);
     uint8_t buf[sizeof(icmpv6_ns_t) + sizeof(icmpv6_opt_lladdr_t)] = {0};
@@ -770,10 +772,10 @@ static void ndp_send_ns_on(uint8_t ifindex, const uint8_t target_ip[16], const u
     if (unicast_mac) mac_copy(dst_mac, unicast_mac);
     else ipv6_multicast_mac(dst_ip, dst_mac);
 
-    icmpv6_send_on_l2(ifindex, dst_ip, src_ip, dst_mac, buf, plen, 255);
+    return icmpv6_send_on_l2(ifindex, dst_ip, src_ip, dst_mac, buf, plen, 255);
 }
 
-static void ndp_send_rs_on(uint8_t ifindex) {
+static bool ndp_send_rs_on(uint8_t ifindex) {
     uint8_t src_ip[16] = {0};
     l2_interface_t* l2 = l2_interface_find_by_index(ifindex);
 
@@ -782,7 +784,7 @@ static void ndp_send_rs_on(uint8_t ifindex) {
             l3_ipv6_interface_t* v6 = l2->l3_v6[i];
             if (!v6) continue;
             if (v6->cfg == IPV6_CFG_DISABLE) continue;
-            if (v6->dad_state == IPV6_DAD_FAILED) continue;
+            if (v6->dad_state != IPV6_DAD_OK) continue;
 
             if (ipv6_is_linklocal(v6->ip)) {
                 ipv6_cpy(src_ip, v6->ip);
@@ -821,10 +823,10 @@ static void ndp_send_rs_on(uint8_t ifindex) {
     uint8_t dst_mac[6];
     ipv6_multicast_mac(dst_ip, dst_mac);
 
-    icmpv6_send_on_l2(ifindex, dst_ip, src_ip, dst_mac, buf, plen, 255);
+    return icmpv6_send_on_l2(ifindex, dst_ip, src_ip, dst_mac, buf, plen, 255);
 }
 
-static void ndp_send_probe(uint8_t ifindex, ndp_entry_t* e) {
+static bool ndp_send_probe(uint8_t ifindex, ndp_entry_t* e) {
     uint8_t src_ip[16] = {0};
     l2_interface_t* l2 = l2_interface_find_by_index(ifindex);
 
@@ -834,26 +836,29 @@ static void ndp_send_probe(uint8_t ifindex, ndp_entry_t* e) {
     }
 
     if (l2 && ipv6_is_unspecified(src_ip)) {
-        int best = -1;
-        for (int i = 0; i < MAX_IPV6_PER_INTERFACE; i++) {
-            l3_ipv6_interface_t* v6 = l2->l3_v6[i];
-            if (!ipv6_l3_is_ready(v6)) continue;
-
-            if (ipv6_is_linklocal(e->ip)) {
-                if (!ipv6_is_linklocal(v6->ip)) continue;
+        if (ipv6_is_linklocal(e->ip)) {
+            l3_ipv6_interface_t* v6 = l2_ipv6_ready_linklocal(l2);
+            if (v6) ipv6_cpy(src_ip, v6->ip);
+        } else {
+            int best = -1;
+            for (int i = 0; i < MAX_IPV6_PER_INTERFACE; i++) {
+                l3_ipv6_interface_t* v6 = l2->l3_v6[i];
+                if (!ipv6_l3_is_ready(v6) || ipv6_is_linklocal(v6->ip)) continue;
+                int common = ipv6_common_prefix_len(v6->ip, e->ip);
+                if (common <= best) continue;
+                best = common;
                 ipv6_cpy(src_ip, v6->ip);
-                break;
             }
-
-            if (ipv6_is_linklocal(v6->ip)) continue;
-            int common = ipv6_common_prefix_len(v6->ip, e->ip);
-            if (common <= best) continue;
-            best = common;
-            ipv6_cpy(src_ip, v6->ip);
         }
     }
 
-    ndp_send_ns_on(ifindex, e->ip, src_ip, e->state == NDP_STATE_PROBE ? e->mac : NULL);
+    if (ipv6_is_unspecified(src_ip)) {
+        l3_ipv6_interface_t* v6 = l2_ipv6_ready_linklocal(l2);
+        if (v6) ipv6_cpy(src_ip, v6->ip);
+    }
+
+    if (ipv6_is_unspecified(src_ip)) return false;
+    return ndp_send_ns_on(ifindex, e->ip, src_ip, e->state == NDP_STATE_PROBE ? e->mac : NULL);
 }
 
 void ndp_note_default_router(uint8_t ifindex, const uint8_t router[16]) {
@@ -895,9 +900,9 @@ void ndp_note_default_router(uint8_t ifindex, const uint8_t router[16]) {
         r->last_probe_ms = now ? now : 1;
         e->is_router = 1;
         e->ttl_ms = t->reachable_time_ms*4;
-        e->probes_sent = NDP_MAX_PROBES;
+        e->probes_sent = NDP_MAX_PROBES-1;
         e->timer_ms = t->retrans_timer_ms;
-        ndp_send_probe(ifindex, e);
+        if (ndp_send_probe(ifindex, e)) e->probes_sent++;
         ndp_daemon_kick();
     }
 }
@@ -906,6 +911,7 @@ static void ndp_table_tick_for_l2(uint8_t ifindex, uint32_t ms) {
     l2_interface_t* l2 = l2_interface_find_by_index(ifindex);
     ndp_table_impl_t* t = l2 ? (ndp_table_impl_t*)l2->nd_table : NULL;
     if (!t) return;
+    bool operational = l2_interface_is_operational(l2);
 
     if (t->reachable_recalc_ms <= ms) {
         uint32_t low = t->base_reachable_time_ms / 2;
@@ -930,12 +936,12 @@ static void ndp_table_tick_for_l2(uint8_t ifindex, uint32_t ms) {
     for (int i = 0; i < NDP_TABLE_MAX; i++) {
         ndp_entry_t* e =&t->entries[i];
 
+        if (e->static_entry) continue;
         if (!e->ttl_ms) {
             if (e->state != NDP_STATE_UNUSED) ndp_entry_clear(e);
             continue;
         }
 
-        if (e->static_entry) continue;
         if (e->ttl_ms <= ms) {
             ndp_entry_clear(e);
             continue;
@@ -950,11 +956,11 @@ static void ndp_table_tick_for_l2(uint8_t ifindex, uint32_t ms) {
 
         switch (e->state) {
         case NDP_STATE_INCOMPLETE:
-            if (e->timer_ms == 0) {
+        case NDP_STATE_PROBE:
+            if (operational && e->timer_ms == 0) {
                 if (e->probes_sent < NDP_MAX_PROBES) {
-                    e->probes_sent++;
                     e->timer_ms = t->retrans_timer_ms;
-                    ndp_send_probe(ifindex, e);
+                    if (ndp_send_probe(ifindex, e)) e->probes_sent++;
                 } else {
                     ndp_neighbor_failed(ifindex, t, e);
                 }
@@ -966,23 +972,11 @@ static void ndp_table_tick_for_l2(uint8_t ifindex, uint32_t ms) {
             break;
 
         case NDP_STATE_DELAY:
-            if (e->timer_ms == 0) {
+            if (operational && e->timer_ms == 0) {
                 e->state = NDP_STATE_PROBE;
                 e->probes_sent = 0;
                 e->timer_ms = t->retrans_timer_ms;
-                ndp_send_probe(ifindex, e);
-            }
-            break;
-
-        case NDP_STATE_PROBE:
-            if (e->timer_ms == 0) {
-                if (e->probes_sent < NDP_MAX_PROBES) {
-                    e->probes_sent++;
-                    e->timer_ms = t->retrans_timer_ms;
-                    ndp_send_probe(ifindex, e);
-                } else {
-                    ndp_neighbor_failed(ifindex, t, e);
-                }
+                if (ndp_send_probe(ifindex, e)) e->probes_sent++;
             }
             break;
 
@@ -1062,10 +1056,9 @@ bool ndp_send_or_queue_on(uint8_t ifindex, const uint8_t next_hop[16], netpkt_t*
     e->pending_len++;
     e->pending_bytes += len;
 
-    if (!e->probes_sent || !e->timer_ms) {
+    if (!e->timer_ms && e->probes_sent < NDP_MAX_PROBES && l2_interface_is_operational(l2)) {
         e->timer_ms = t->retrans_timer_ms;
-        e->probes_sent++;
-        ndp_send_probe(ifindex, e);
+        if (ndp_send_probe(ifindex, e)) e->probes_sent++;
     }
     ndp_daemon_kick();
 
@@ -1152,6 +1145,7 @@ void ndp_input(uint8_t ifindex, const uint8_t src_ip[16], const uint8_t dst_ip[1
         if (self->dad_state != IPV6_DAD_OK) {
             if (dad && (self->dad_state == IPV6_DAD_IN_PROGRESS || self->dad_requested)) {
                 self->dad_state = IPV6_DAD_FAILED;
+                self->l2->mcast_refresh = true;
                 self->dad_timer_ms = 0;
                 self->dad_probes_sent = 0;
                 self->dad_requested = 0;
@@ -1242,6 +1236,7 @@ void ndp_input(uint8_t ifindex, const uint8_t src_ip[16], const uint8_t dst_ip[1
 
             if (v6->dad_state == IPV6_DAD_IN_PROGRESS || v6->dad_requested) {
                 v6->dad_state = IPV6_DAD_FAILED;
+                l2->mcast_refresh = true;
                 v6->dad_requested = 0;
                 v6->dad_timer_ms = 0;
                 v6->dad_probes_sent = 0;
@@ -1540,10 +1535,10 @@ void ndp_input(uint8_t ifindex, const uint8_t src_ip[16], const uint8_t dst_ip[1
                     if (!fallback) fallback = v6;
 
                     if (!ipv6_is_unspecified(v6->prefix)) {
-                        if (ipv6_common_prefix_len(v6->prefix, src_ip) < 64) continue;
+                        if (!ipv6_prefix_matches(v6->prefix, src_ip, 64)) continue;
                     } else if (!ipv6_is_placeholder_gua(v6->ip)) {
                         if (ipv6_is_unspecified(v6->ip) || ipv6_is_multicast(v6->ip) || ipv6_is_linklocal(v6->ip)) continue;
-                        if (ipv6_common_prefix_len(v6->ip, src_ip) < 64) continue;
+                        if (!ipv6_prefix_matches(v6->ip, src_ip, 64)) continue;
                     }
 
                     dns_l3 = v6;
@@ -1568,7 +1563,8 @@ static bool ndp_has_timed_work(void) {
     uint8_t n = l2_interface_count();
     for (uint8_t i = 0; i < n; i++) {
         l2_interface_t* l2 = l2_interface_at(i);
-        if (!l2_interface_is_operational(l2) || !l2->nd_table) continue;
+        if (!l2 || !l2->nd_table) continue;
+        bool operational = l2_interface_is_operational(l2);
 
         ndp_table_impl_t* t = (ndp_table_impl_t*)l2->nd_table;
         for (int r = 0; r < NDP_DEFAULT_ROUTER_MAX; r++) if (t->routers[r].used && t->routers[r].lifetime_ms) return true;
@@ -1582,7 +1578,7 @@ static bool ndp_has_timed_work(void) {
             l3_ipv6_interface_t* v6 = l2->l3_v6[s];
             if (!v6 || v6->cfg == IPV6_CFG_DISABLE) continue;
 
-            if (v6->dad_requested || v6->dad_state == IPV6_DAD_IN_PROGRESS || v6->dad_state == IPV6_DAD_FAILED) return true;
+            if (v6->dad_state == IPV6_DAD_FAILED || (operational && (v6->dad_requested || v6->dad_state == IPV6_DAD_IN_PROGRESS))) return true;
             if (v6->dad_state == IPV6_DAD_OK && ipv6_is_linklocal(v6->ip)) has_lla_ok = true;
 
             if (v6->ra_last_update_ms) {
@@ -1591,7 +1587,7 @@ static bool ndp_has_timed_work(void) {
             }
         }
 
-        if (t && has_lla_ok && t->rs_tries < 3) return true;
+        if (operational && has_lla_ok && t->rs_tries < 3) return true;
     }
 
     return false;
@@ -1631,7 +1627,8 @@ static int ndp_daemon_entry(int argc, char* argv[]) {
 
         for (uint8_t i = 0; i < n; i++) {
             l2_interface_t* l2 = l2_interface_at(i);
-            if (!l2_interface_is_operational(l2) || !l2->nd_table) continue;
+            if (!l2 || !l2->nd_table) continue;
+            bool operational = l2_interface_is_operational(l2);
 
             if (elapsed_ms) ndp_table_tick_for_l2(l2->ifindex, elapsed_ms);
 
@@ -1651,6 +1648,11 @@ static int ndp_daemon_entry(int argc, char* argv[]) {
                     continue;
                 }
 
+                if (!operational) {
+                    handle_lifetimes(now_ms, v6);
+                    continue;
+                }
+
                 bool dad_started_now = 0;
 
                 if (v6->dad_requested && v6->dad_state == IPV6_DAD_NONE) {
@@ -1661,9 +1663,9 @@ static int ndp_daemon_entry(int argc, char* argv[]) {
 
                     v6->dad_requested = 0;
                     v6->dad_state = IPV6_DAD_IN_PROGRESS;
-                    v6->dad_probes_sent = 1;
+                    v6->dad_probes_sent = 0;
                     v6->dad_timer_ms = 0;
-                    ndp_send_ns_on(l2->ifindex, v6->ip, (const uint8_t[16]){0}, NULL);
+                    if (ndp_send_ns_on(l2->ifindex, v6->ip, (const uint8_t[16]){0}, NULL)) v6->dad_probes_sent++;
                     dad_started_now = 1;
                 }
 
@@ -1675,12 +1677,12 @@ static int ndp_daemon_entry(int argc, char* argv[]) {
                         if (v6->dad_timer_ms >= dad_retrans_ms) {
                             v6->dad_timer_ms = 0;
 
-                            ndp_send_ns_on(l2->ifindex, v6->ip, (const uint8_t[16]){0}, NULL);
-                            v6->dad_probes_sent++;
+                            if (ndp_send_ns_on(l2->ifindex, v6->ip, (const uint8_t[16]){0}, NULL)) v6->dad_probes_sent++;
                         }
                     } else if (v6->dad_timer_ms >= dad_retrans_ms) {
                         v6->dad_timer_ms = 0;
                         v6->dad_state = IPV6_DAD_OK;
+                        l2->mcast_refresh = true;
                         lla_became_ready |= ipv6_is_linklocal(v6->ip);
                         dns_daemon_kick();
 
@@ -1698,13 +1700,12 @@ static int ndp_daemon_entry(int argc, char* argv[]) {
             }
 
             if (lla_became_ready) apply_ra_policy(now_ms, l2);
-            if (ndp) {
+            if (operational) {
                 if (!has_lla_ok) {
                     ndp->rs_tries = 0;
                     ndp->rs_timer_ms = 0;
                 } else if (ndp->rs_tries == 0) {
-                    ndp_send_rs_on(l2->ifindex);
-                    ndp->rs_tries = 1;
+                    if (ndp_send_rs_on(l2->ifindex)) ndp->rs_tries = 1;
                     ndp->rs_timer_ms = 0;
                 } else if (ndp->rs_tries < 3 && elapsed_ms) {
                     if (UINT32_MAX - ndp->rs_timer_ms < elapsed_ms) ndp->rs_timer_ms = UINT32_MAX;
@@ -1712,15 +1713,14 @@ static int ndp_daemon_entry(int argc, char* argv[]) {
 
                     if (ndp->rs_timer_ms >= 4000) {
                         ndp->rs_timer_ms = 0;
-                        ndp_send_rs_on(l2->ifindex);
-                        ndp->rs_tries++;
+                        if (ndp_send_rs_on(l2->ifindex)) ndp->rs_tries++;
                     }
                 }
             }
         }
 
         if (!ndp_has_timed_work()) break;
-        msleep(tick_ms);
+        msleep(tick_ms); //TODO event
     }
 
     irq = irq_save_disable();
@@ -1765,5 +1765,23 @@ void ndp_link_state_changed(uint8_t ifindex, bool up) {
     if (!up) {
         ipv6_redirect_invalidate(ifindex, NULL);
         ipv6_rt_onlink_clear(ifindex);
-    } else ndp_daemon_kick();
+
+        for (int i = 0; i < NDP_TABLE_MAX; i++) {
+            ndp_entry_t* e = &t->entries[i];
+            if (e->static_entry || e->state == NDP_STATE_UNUSED) continue;
+            if (e->state != NDP_STATE_INCOMPLETE) e->state = NDP_STATE_STALE;
+            e->probes_sent = 0;
+            e->timer_ms = 0;
+        }
+
+        for (int i = 0; i < MAX_IPV6_PER_INTERFACE; i++) {
+            l3_ipv6_interface_t* v6 = l2->l3_v6[i];
+            if (!v6 || v6->dad_state != IPV6_DAD_IN_PROGRESS) continue;
+            v6->dad_requested = 1;
+            v6->dad_state = IPV6_DAD_NONE;
+            v6->dad_probes_sent = 0;
+            v6->dad_timer_ms = 0;
+        }
+    }
+    ndp_daemon_kick();
 }

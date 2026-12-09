@@ -89,8 +89,8 @@ uint64_t get_time(){
     return timer_now_msec();
 }
 
-socket_handle_t socket_create(protocol_t protocol, const SocketOptions* extra){
-    return create_socket(protocol, extra);
+socket_handle_t socket_create(SocketKind kind, protocol_t protocol, const SocketOptions* extra){
+    return create_socket(kind, protocol, extra);
 }
 
 int32_t socket_bind(socket_handle_t handle, const SockBindSpec* spec, uint16_t port){

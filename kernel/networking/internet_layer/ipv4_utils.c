@@ -1,27 +1,17 @@
 #include "ipv4_utils.h"
 #include "std/string.h"
 
-bool ipv4_is_unspecified(uint32_t ip) { return ip == 0; }
-bool ipv4_is_loopback(uint32_t ip) { return (ip & 0xFF000000u) == 0x7F000000u; }
-bool ipv4_is_multicast(uint32_t ip) { return (ip & 0xF0000000u) == 0xE0000000u; }
-bool ipv4_is_link_local(uint32_t ip) { return (ip & 0xFFFF0000u) == 0xA9FE0000u; }
 bool ipv4_is_private(uint32_t ip) {
     if ((ip & 0xFF000000u) == 0x0A000000u) return true;
     if ((ip & 0xFFF00000u) == 0xAC100000u) return true;
     if ((ip & 0xFFFF0000u) == 0xC0A80000u) return true;
     return false;
 }
-bool ipv4_is_cgnat(uint32_t ip) { return (ip & 0xFFC00000u) == 0x64400000u; }
+
 bool ipv4_is_documentation(uint32_t ip) {
     if ((ip & 0xFFFFFF00u) == 0xC0000200u) return true;
     if ((ip & 0xFFFFFF00u) == 0xC6336400u) return true;
     if ((ip & 0xFFFFFF00u) == 0xCB007100u) return true;
-    return false;
-}
-bool ipv4_is_benchmark(uint32_t ip) { return (ip & 0xFFFE0000u) == 0xC6120000u; }
-bool ipv4_is_reserved(uint32_t ip) {
-    if ((ip & 0xF0000000u) == 0xF0000000u) return true;
-    if ((ip & 0xFF000000u) == 0xFF000000u) return true;
     return false;
 }
 bool ipv4_is_reserved_special(uint32_t ip) {
@@ -58,18 +48,6 @@ bool ipv4_l3_is_ready(l3_ipv4_interface_t *v4) {
     return true;
 }
 
-bool ipv4_mask_is_contiguous(uint32_t mask) {
-    if (mask == 0) return true;
-    return ((mask | (mask - 1u)) == IPV4_LIMITED_BROADCAST);
-}
-
-int ipv4_prefix_len(uint32_t mask) {
-    return mask == UINT32_MAX ? 32 : __builtin_clz(~mask);
-}
-
-uint32_t ipv4_net(uint32_t ip, uint32_t mask) { return ip & mask; }
-uint32_t ipv4_broadcast_calc(uint32_t ip, uint32_t mask) { return (mask == 0) ? 0 : ((ip & mask) | ~mask); }
-
 bool ipv4_is_network_address(uint32_t ip, uint32_t mask) {
     if (!ipv4_mask_is_contiguous(mask)) return false;
     if (mask == 0 || mask == IPV4_LIMITED_BROADCAST) return false;
@@ -81,8 +59,6 @@ bool ipv4_is_broadcast_address(uint32_t ip, uint32_t mask) {
     if (mask == 0 || mask == IPV4_LIMITED_BROADCAST) return false;
     return (ip & ~mask) == ~mask;
 }
-
-bool ipv4_is_limited_broadcast(uint32_t ip) { return ip == IPV4_LIMITED_BROADCAST; }
 
 bool ipv4_is_directed_broadcast(uint32_t ip, uint32_t mask, uint32_t dst) {
     if (!ipv4_mask_is_contiguous(mask)) return false;

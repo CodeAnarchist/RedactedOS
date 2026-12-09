@@ -3,13 +3,17 @@
 #include "networking/firewall.h"
 #include "network_dispatch.hpp"
 #include "networking/interface_manager.h"
+#include "exceptions/irq.h"
 
+static NetworkDispatch dispatch_instance;
 static NetworkDispatch *dispatch = 0;
+static bool initialized = 0;
 
 bool network_init(system_module *mod) {
-    dispatch = new NetworkDispatch();
-    if (!dispatch) return false;
-    return dispatch->init();
+    if (dispatch) return initialized;
+    dispatch = &dispatch_instance;
+    initialized = dispatch->init();
+    return initialized;
 }
 
 void network_handle_download_interrupt_nic(uint16_t nic_id) {
@@ -24,13 +28,7 @@ int network_net_task_entry(int argc, char* argv[]) {
 }
 
 int net_tx_packet_on(uint8_t ifindex, netpkt_t* pkt) {
-    if (!dispatch || !pkt || !netpkt_len(pkt)) return -1;
-    l2_interface_t *l2 = l2_interface_find_by_index(ifindex);
-    if (!l2 || !l2->is_up) return -1;
-    if (l2->parent_ifindex) {
-        l2_interface_t *parent = l2_interface_find_by_index(l2->parent_ifindex);
-        if (!parent || !parent->is_up) return -1;
-    }
+    if (!dispatch) return -1;
     return dispatch->enqueue_packet(ifindex, pkt) ? 0 : -1;
 }
 
@@ -65,8 +63,10 @@ bool network_sync_multicast(uint8_t ifindex, const uint8_t* macs, uint32_t count
 }
 
 void network_cleanup_process(uint16_t pid) {
+    irq_flags_t irq = irq_save_disable(); //TODO lock
     firewall_cleanup_process(pid);
     socket_core_close_process(pid);
+    irq_restore(irq);
 }
 
 system_module net_module = (system_module){

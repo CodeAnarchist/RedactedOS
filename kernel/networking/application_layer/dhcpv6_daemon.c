@@ -127,7 +127,7 @@ void dhcpv6_force_confirm_all() {
 }
 
 void dhcpv6_force_release_l3(l3_id_t l3_id) {
-    l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(l3_id);
+    l3_ipv6_interface_t* v6 = l3_v6(l3_id);
     if (!v6 || v6->cfg != IPV6_CFG_DHCPV6) return;
     uint32_t index = (uint32_t)l3_id - MAX_IPV4_L3_INTERFACES - 1;
     if (index >= MAX_IPV6_L3_INTERFACES) return;
@@ -138,7 +138,7 @@ void dhcpv6_force_release_l3(l3_id_t l3_id) {
 }
 
 void dhcpv6_force_decline_l3(l3_id_t l3_id) {
-    l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(l3_id);
+    l3_ipv6_interface_t* v6 = l3_v6(l3_id);
     if (!v6 || v6->cfg != IPV6_CFG_DHCPV6) return;
     uint32_t index = (uint32_t)l3_id - MAX_IPV4_L3_INTERFACES - 1;
     if (index >= MAX_IPV6_L3_INTERFACES) return;
@@ -223,7 +223,7 @@ static void ensure_binds() {
 
         l3_ipv6_interface_t* t = NULL;
         if (keep) {
-            t = l3_ipv6_find_by_id(b->target_l3_id);
+            t = l3_v6(b->target_l3_id);
             if (!t) keep = false;
         }
 
@@ -240,7 +240,7 @@ static void ensure_binds() {
 
         l3_ipv6_interface_t* llv6 = NULL;
         if (keep) {
-            llv6 = l3_ipv6_find_by_id(b->bound_linklocal_l3_id);
+            llv6 = l3_v6(b->bound_linklocal_l3_id);
             if (!llv6 || llv6->generation != b->bound_linklocal_generation || !ipv6_l3_is_ready(llv6) || !ipv6_is_linklocal(llv6->ip)) keep = false;
         }
 
@@ -286,14 +286,7 @@ static void ensure_binds() {
         }
         if (!target) continue;
 
-        l3_ipv6_interface_t* llv6 = NULL;
-        for (int i = 0; i < MAX_IPV6_PER_INTERFACE; i++) {
-            l3_ipv6_interface_t* v6 = l2->l3_v6[i];
-            if (!ipv6_l3_is_ready(v6)) continue;
-            if (!ipv6_is_linklocal(v6->ip)) continue;
-            llv6 = v6;
-            break;
-        }
+        l3_ipv6_interface_t* llv6 = l2_ipv6_ready_linklocal(l2);
         if (!llv6) continue;
 
         dhcpv6_bind_t* b = (dhcpv6_bind_t*)zalloc(sizeof(*b));
@@ -314,7 +307,7 @@ static void ensure_binds() {
             b->mac_ok = 1;
         }
 
-        b->sock = create_socket(PROTO_UDP, &(SocketOptions){.flags = SOCK_OPT_NONBLOCK});
+        b->sock = create_socket(SOCKET_KIND_UDP, PROTO_UDP, &(SocketOptions){.flags = SOCK_OPT_NONBLOCK});
         if (!b->sock) {
             free_sized(b, sizeof(*b));
             continue;
@@ -340,9 +333,9 @@ static void fsm_once(dhcpv6_bind_t* b, uint32_t tick_ms, bool force_renew, bool 
     if (!b || !b->mac_ok || !b->sock) return;
     if (b->done) return;
 
-    l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(b->target_l3_id);
+    l3_ipv6_interface_t* v6 = l3_v6(b->target_l3_id);
     if (!v6 || v6->generation != b->target_generation) return;
-    l3_ipv6_interface_t* llv6 = l3_ipv6_find_by_id(b->bound_linklocal_l3_id);
+    l3_ipv6_interface_t* llv6 = l3_v6(b->bound_linklocal_l3_id);
     if (!llv6 || llv6->generation != b->bound_linklocal_generation) return;
     bool stateful = (v6->cfg == IPV6_CFG_DHCPV6);
     bool stateless = ((v6->cfg & IPV6_CFG_STATELESS) == IPV6_CFG_STATELESS && v6->dhcpv6_stateless);
@@ -454,6 +447,7 @@ static void fsm_once(dhcpv6_bind_t* b, uint32_t tick_ms, bool force_renew, bool 
         start_exchange(v6, b, DHCPV6_S_SOLICIT);
     }
 
+    state = v6->dhcpv6_state;
     if (b->xid24) {
         for (int packets = 0; packets < 4; packets++) {
             uint8_t rx[DHCPV6_MAX_MSG];
@@ -785,7 +779,7 @@ int dhcpv6_daemon_entry(int argc, char* argv[]) {
             for (linked_list_node_t* it = g_dhcpv6_binds->head; it; it = it->next) {
                 dhcpv6_bind_t* b = (dhcpv6_bind_t*)it->data;
                 if (!b || b->done || !b->sock) continue;
-                l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(b->target_l3_id);
+                l3_ipv6_interface_t* v6 = l3_v6(b->target_l3_id);
                 if (!v6 || !v6->l2 || !v6->l2->is_up) continue;
 
                 bool stateful = v6->cfg == IPV6_CFG_DHCPV6;
@@ -803,7 +797,7 @@ int dhcpv6_daemon_entry(int argc, char* argv[]) {
             for (linked_list_node_t* it = g_dhcpv6_binds->head; it; it = it->next) {
                 dhcpv6_bind_t* b = (dhcpv6_bind_t*)it->data;
                 if (!b || b->done || !b->sock) continue;
-                l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(b->target_l3_id);
+                l3_ipv6_interface_t* v6 = l3_v6(b->target_l3_id);
                 if (!v6 || !v6->l2 || !v6->l2->is_up) continue;
 
                 uint32_t wait_ms = DHCPV6_IDLE_TICK_MS;
@@ -814,6 +808,7 @@ int dhcpv6_daemon_entry(int argc, char* argv[]) {
                     if (!b->retry_left_ms) wait_ms = DHCPV6_ACTIVE_TICK_MS;
                     if (state == DHCPV6_S_RENEWING && b->t2_left_ms < wait_ms) wait_ms = b->t2_left_ms;
                     if (b->lease_left_ms < wait_ms) wait_ms = b->lease_left_ms;
+                    if ((state == DHCPV6_S_RENEWING || state == DHCPV6_S_REBINDING) && b->lease_left_ms <= 2u * DHCPV6_IDLE_TICK_MS && wait_ms > DHCPV6_ACTIVE_TICK_MS) wait_ms = DHCPV6_ACTIVE_TICK_MS;
                 } else if (state == DHCPV6_S_BOUND) {
                     uint64_t next = b->lease_left_ms;
                     if (b->t1_left_ms < next) next = b->t1_left_ms;
@@ -865,15 +860,7 @@ void dhcpv6_daemon_kick(void) {
         l2_interface_t* l2 = l2_interface_at(i);
         if (!l2 || !l2->is_up) continue;
 
-        bool has_linklocal = false;
-        for (int s = 0; s < MAX_IPV6_PER_INTERFACE; s++) {
-            l3_ipv6_interface_t* v6 = l2->l3_v6[s];
-            if (ipv6_l3_is_ready(v6) && ipv6_is_linklocal(v6->ip)) {
-                has_linklocal = true;
-                break;
-            }
-        }
-        if (!has_linklocal) continue;
+        if (!l2_ipv6_ready_linklocal(l2)) continue;
 
         for (int s = 0; s < MAX_IPV6_PER_INTERFACE; s++) {
             l3_ipv6_interface_t* v6 = l2->l3_v6[s];

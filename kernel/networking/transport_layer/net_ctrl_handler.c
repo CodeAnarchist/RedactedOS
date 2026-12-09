@@ -22,7 +22,6 @@ typedef struct {
     uint8_t ifname_len;
     char ifname[16];
     char parent_name[16];
-    uint8_t parent_name_len;
     uint16_t vlan_id;
     uint8_t mac[MAC_ADDR_LEN];
     uint16_t metric;
@@ -45,17 +44,16 @@ typedef struct {
 } net_ctrl_attrs_t;
 
 static bool net_ctrl_read_attrs(const uint8_t* p, uint32_t len, net_ctrl_attrs_t* out) {
-    if (!out) return false;
+    if (!out || (len && !p)) return false;
     memset(out, 0, sizeof(*out));
     uint32_t off = 0;
     while (off < len) {
         if (len - off < sizeof(NetCtrlAttr)) return false;
-        const NetCtrlAttr* attr = (const NetCtrlAttr*)(p + off);
         NetCtrlAttr a;
-        memcpy(&a, attr, sizeof(a));
+        memcpy(&a, p + off, sizeof(a));
         off += sizeof(a);
         if (a.length > len - off) return false;
-        const uint8_t* v = NET_CTRL_ATTR_CONST_DATA(attr);
+        const uint8_t* v = p + off;
         switch ((uint32_t)a.ext) {
             case NET_CTRL_EXT_IFINDEX:
                 if (a.length != sizeof(uint8_t)) return false;
@@ -156,7 +154,6 @@ static bool net_ctrl_read_attrs(const uint8_t* p, uint32_t len, net_ctrl_attrs_t
             case NET_CTRL_EXT_PARENT_IFNAME:
                 if (!a.length || a.length >= sizeof(out->parent_name)) return false;
                 memcpy(out->parent_name, v, a.length);
-                out->parent_name_len = (uint8_t)a.length;
                 out->present |= 1u << NET_CTRL_EXT_PARENT_IFNAME;
                 break;
             case NET_CTRL_EXT_ADDRESS:
@@ -253,7 +250,7 @@ static int32_t net_ctrl_link_upd(const net_ctrl_attrs_t* a) {
     if (!l2) return SOCK_ERR_INVAL;
     if (NET_CTRL_HAS(a, NET_CTRL_EXT_MTU)) return SOCK_ERR_UNSUP;
     if (NET_CTRL_HAS(a, NET_CTRL_EXT_STATE) && !l2_interface_set_up(l2->ifindex, a->state != 0)) return SOCK_ERR_SYS;
-    if (NET_CTRL_HAS(a, NET_CTRL_EXT_METRIC) && !l2_interface_set_metric(l2->ifindex, a->metric)) return SOCK_ERR_INVAL;
+    if (NET_CTRL_HAS(a, NET_CTRL_EXT_METRIC) && !l2_interface_set_metric(l2->ifindex, a->metric, false)) return SOCK_ERR_INVAL;
     return SOCK_OK;
 }
 
@@ -275,7 +272,7 @@ static int32_t net_ctrl_link_add(const net_ctrl_attrs_t* a) {
     memcpy(name, a->ifname, a->ifname_len);
     uint8_t ifindex = l2_vlan_create(parent->ifindex, a->vlan_id, name);
     if (!ifindex) return SOCK_ERR_INVAL;
-    if (NET_CTRL_HAS(a, NET_CTRL_EXT_METRIC) && !l2_interface_set_metric(ifindex, a->metric)) {
+    if (NET_CTRL_HAS(a, NET_CTRL_EXT_METRIC) && !l2_interface_set_metric(ifindex, a->metric, false)) {
         l2_vlan_destroy(ifindex);
         return SOCK_ERR_SYS;
     }
@@ -388,15 +385,15 @@ static int32_t net_ctrl_addr_apply(const net_ctrl_attrs_t* a, bool update) {
         if (config != IPV4_CFG_STATIC && NET_CTRL_HAS(a, NET_CTRL_EXT_PREFIX_LEN) && a->prefix_len > 32) return SOCK_ERR_INVAL;
         uint32_t mask = 0;
         if (config == IPV4_CFG_STATIC) {
-            if (a->prefix_len >= 32) mask = 0xFFFFFFFF;
-            else if (a->prefix_len) mask = 0xFFFFFFFF << (32 - a->prefix_len);
+            if (a->prefix_len == 32) mask = UINT32_MAX;
+            else if (a->prefix_len) mask = UINT32_MAX << (32 - a->prefix_len);
         }
         if (config != IPV4_CFG_STATIC) {
             ip = 0;
             gw = 0;
         }
         if (update) {
-            l3_ipv4_interface_t* current = l3_ipv4_find_by_id(a->l3_id);
+            l3_ipv4_interface_t* current = l3_v4(a->l3_id);
             if (!current || !current->l2) return SOCK_ERR_NOT_FOUND;
             if (config == IPV4_CFG_STATIC && net_ctrl_v4_overlap(current->l2, current, ip, mask)) return SOCK_ERR_INVAL;
             return l3_ipv4_update(a->l3_id, ip, mask, gw, (ipv4_cfg_t)config, NULL) ? SOCK_OK : SOCK_ERR_INVAL;
@@ -422,8 +419,9 @@ static int32_t net_ctrl_addr_apply(const net_ctrl_attrs_t* a, bool update) {
 
 static int32_t net_ctrl_addr_del(const net_ctrl_attrs_t* a) {
     if (NET_CTRL_HAS(a, NET_CTRL_EXT_L3_ID)) {
-        if (l3_ipv4_find_by_id(a->l3_id)) return l3_ipv4_remove_from_interface(a->l3_id) ? SOCK_OK : SOCK_ERR_INVAL;
-        if (l3_ipv6_find_by_id(a->l3_id)) return l3_ipv6_remove_from_interface(a->l3_id) ? SOCK_OK : SOCK_ERR_INVAL;
+        ip_version_t ver = l3_ip_version(a->l3_id);
+        if (ver == IP_VER4) return l3_ipv4_remove_from_interface(a->l3_id) ? SOCK_OK : SOCK_ERR_INVAL;
+        if (ver == IP_VER6) return l3_ipv6_remove_from_interface(a->l3_id) ? SOCK_OK : SOCK_ERR_INVAL;
         return SOCK_ERR_INVAL;
     }
     if (!NET_CTRL_HAS(a, NET_CTRL_EXT_ADDRESS)) return SOCK_ERR_INVAL;
@@ -497,8 +495,8 @@ static bool net_ctrl_route_dump(const net_ctrl_attrs_t* a, buffer* b) {
 static int32_t net_ctrl_route_apply(const net_ctrl_attrs_t* a, bool add) {
     if (!NET_CTRL_HAS(a, NET_CTRL_EXT_L3_ID) || !NET_CTRL_HAS(a, NET_CTRL_EXT_ADDRESS) || !NET_CTRL_HAS(a, NET_CTRL_EXT_PREFIX_LEN)) return SOCK_ERR_INVAL;
     uint16_t metric = NET_CTRL_HAS(a, NET_CTRL_EXT_METRIC) ? a->metric : 0;
-    l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(a->l3_id);
-    if (v4) {
+    if (a->l3_id <= MAX_IPV4_L3_INTERFACES) {
+        l3_ipv4_interface_t* v4 = l3_v4(a->l3_id);
         uint32_t network = 0;
         uint32_t gw = 0;
         if (!v4 || v4->is_localhost || a->address.ver != IP_VER4) return SOCK_ERR_INVAL;
@@ -512,22 +510,22 @@ static int32_t net_ctrl_route_apply(const net_ctrl_attrs_t* a, bool add) {
         if (!v4->routing_table) v4->routing_table = ipv4_rt_create(v4->l3_id);
         if (!v4->routing_table) return SOCK_ERR_SYS;
         uint32_t mask = 0;
-        if (a->prefix_len >= 32) mask = 0xFFFFFFFF;
-        else if (a->prefix_len) mask = 0xFFFFFFFF << (32 -a->prefix_len);
+        if (a->prefix_len == 32) mask = UINT32_MAX;
+        else if (a->prefix_len) mask = UINT32_MAX << (32 -a->prefix_len);
         bool exists = false;
         int n = ipv4_rt_count((const ipv4_rt_table_t*)v4->routing_table);
         for (int i = 0; i < n; i++) {
             ipv4_rt_entry_t e;
-            if (ipv4_rt_get((const ipv4_rt_table_t*)v4->routing_table, i, &e) && e.network == (network & mask) && e.mask == mask) {
+            if (ipv4_rt_get((const ipv4_rt_table_t*)v4->routing_table, i, &e) && e.network == (ipv4_net(network, mask)) && e.mask == mask) {
                 exists = true;
                 break;
             }
         }
         if (add && exists) return SOCK_ERR_EXIST;
         if (!add && !exists) return SOCK_ERR_NOT_FOUND;
-        return ipv4_rt_add_in((ipv4_rt_table_t*)v4->routing_table, network & mask, mask, gw, metric) ? SOCK_OK : SOCK_ERR_INVAL;
+        return ipv4_rt_add_in((ipv4_rt_table_t*)v4->routing_table, ipv4_net(network, mask), mask, gw, metric) ? SOCK_OK : SOCK_ERR_INVAL;
     }
-    l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(a->l3_id);
+    l3_ipv6_interface_t* v6 = l3_v6(a->l3_id);
     if (!v6 || v6->is_localhost || a->address.ver != IP_VER6 || a->prefix_len > 128) return SOCK_ERR_INVAL;
     if (NET_CTRL_HAS(a, NET_CTRL_EXT_GATEWAY) && a->gateway.ver != IP_VER6) return SOCK_ERR_INVAL;
     const uint8_t* gw = NET_CTRL_HAS(a, NET_CTRL_EXT_GATEWAY) ? a->gateway.ip : (const uint8_t[16]){0};
@@ -552,8 +550,8 @@ static int32_t net_ctrl_route_apply(const net_ctrl_attrs_t* a, bool add) {
 
 static int32_t net_ctrl_route_del(const net_ctrl_attrs_t* a) {
     if (!NET_CTRL_HAS(a, NET_CTRL_EXT_L3_ID) || !NET_CTRL_HAS(a, NET_CTRL_EXT_ADDRESS) || !NET_CTRL_HAS(a, NET_CTRL_EXT_PREFIX_LEN)) return SOCK_ERR_INVAL;
-    l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(a->l3_id);
-    if (v4) {
+    if (a->l3_id <= MAX_IPV4_L3_INTERFACES) {
+        l3_ipv4_interface_t* v4 = l3_v4(a->l3_id);
         uint32_t network = 0;
         uint32_t gateway = 0;
         if (!v4 || a->address.ver != IP_VER4 || a->prefix_len > 32) return SOCK_ERR_INVAL;
@@ -564,9 +562,9 @@ static int32_t net_ctrl_route_del(const net_ctrl_attrs_t* a) {
             memcpy(&gateway, a->gateway.ip, sizeof(gateway));
         }
         uint32_t mask = 0;
-        if (a->prefix_len >= 32) mask = 0xFFFFFFFF;
-        else if (a->prefix_len) mask = 0xFFFFFFFF << (32 -(a->prefix_len));
-        uint32_t exact_network = network & mask;
+        if (a->prefix_len == 32) mask = UINT32_MAX;
+        else if (a->prefix_len) mask = UINT32_MAX << (32 -(a->prefix_len));
+        uint32_t exact_network = ipv4_net(network, mask);
         bool found = false;
         int n = ipv4_rt_count((const ipv4_rt_table_t*)v4->routing_table);
         for (int i = 0; i < n; i++) {
@@ -579,7 +577,7 @@ static int32_t net_ctrl_route_del(const net_ctrl_attrs_t* a) {
         if (!found) return SOCK_ERR_NOT_FOUND;
         return ipv4_rt_del_in((ipv4_rt_table_t*)v4->routing_table, exact_network, mask) ? SOCK_OK : SOCK_ERR_NOT_FOUND;
     }
-    l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(a->l3_id);
+    l3_ipv6_interface_t* v6 = l3_v6(a->l3_id);
     if (!v6 || a->address.ver != IP_VER6 || a->prefix_len > 128) return SOCK_ERR_INVAL;
     if (!v6->routing_table) return SOCK_ERR_NOT_FOUND;
     if (NET_CTRL_HAS(a, NET_CTRL_EXT_GATEWAY) && a->gateway.ver != IP_VER6) return SOCK_ERR_INVAL;
@@ -603,44 +601,46 @@ static bool net_ctrl_neigh_dump(const net_ctrl_attrs_t* a, buffer* b) {
     for (uint8_t i = 0; i < count; i++) {
         l2_interface_t* l2 = l2_interface_at(i);
         if (!net_ctrl_l2_matches(l2, a)) continue;
-        arp_entry_t ae[ARP_TABLE_MAX];
-        uint32_t an = arp_table_dump_for_l2(l2->ifindex, ae, ARP_TABLE_MAX);
+        union {
+            arp_entry_t ae[ARP_TABLE_MAX];
+            ndp_entry_t ne[NDP_TABLE_MAX];
+        } entries;
+        uint32_t an = arp_table_dump_for_l2(l2->ifindex, entries.ae, ARP_TABLE_MAX);
         for (uint32_t j = 0; j < an; j++) {
             if (NET_CTRL_HAS(a, NET_CTRL_EXT_ADDRESS)) {
                 uint32_t want = 0;
                 if (a->address.ver != IP_VER4) continue;
                 memcpy(&want, a->address.ip, sizeof(want));
-                if (ae[j].ip != want) continue;
+                if (entries.ae[j].ip != want) continue;
             }
             NetCtrlNeighInfo info;
             memset(&info, 0, sizeof(info));
             info.ifindex = l2->ifindex;
-            info.state = ae[j].state;
-            info.ttl_ms = ae[j].ttl_ms;
+            info.state = entries.ae[j].state;
+            info.ttl_ms = entries.ae[j].ttl_ms;
             info.router_lifetime_ms = 0;
-            if (ae[j].static_entry) info.flags |= NET_CTRL_NEIGH_F_STATIC;
+            if (entries.ae[j].static_entry) info.flags |= NET_CTRL_NEIGH_F_STATIC;
             info.address.ver = IP_VER4;
-            memcpy(info.address.ip, &ae[j].ip, sizeof(ae[j].ip));
-            mac_copy(info.mac, ae[j].mac);
+            memcpy(info.address.ip, &entries.ae[j].ip, sizeof(entries.ae[j].ip));
+            mac_copy(info.mac, entries.ae[j].mac);
             if (buffer_write_lim(b, (const char*)&info, sizeof(info)) != sizeof(info)) return false;
         }
-        ndp_entry_t ne[NDP_TABLE_MAX];
-        uint32_t nn = ndp_table_dump_for_l2(l2->ifindex, ne, NDP_TABLE_MAX);
+        uint32_t nn = ndp_table_dump_for_l2(l2->ifindex, entries.ne, NDP_TABLE_MAX);
         for (uint32_t j = 0; j < nn; j++) {
             if (NET_CTRL_HAS(a, NET_CTRL_EXT_ADDRESS)) {
-                if (a->address.ver != IP_VER6 || ipv6_cmp(a->address.ip, ne[j].ip) != 0) continue;
+                if (a->address.ver != IP_VER6 || ipv6_cmp(a->address.ip, entries.ne[j].ip) != 0) continue;
             }
             NetCtrlNeighInfo info;
             memset(&info, 0, sizeof(info));
             info.ifindex = l2->ifindex;
-            info.state = ne[j].state;
-            info.ttl_ms = ne[j].ttl_ms;
-            info.router_lifetime_ms = ndp_default_router_lifetime_for_l2(l2->ifindex, ne[j].ip);
-            if (ne[j].static_entry) info.flags |= NET_CTRL_NEIGH_F_STATIC;
-            if (ne[j].is_router) info.flags |= NET_CTRL_NEIGH_F_ROUTER;
+            info.state = entries.ne[j].state;
+            info.ttl_ms = entries.ne[j].ttl_ms;
+            info.router_lifetime_ms = ndp_default_router_lifetime_for_l2(l2->ifindex, entries.ne[j].ip);
+            if (entries.ne[j].static_entry) info.flags |= NET_CTRL_NEIGH_F_STATIC;
+            if (entries.ne[j].is_router) info.flags |= NET_CTRL_NEIGH_F_ROUTER;
             info.address.ver = IP_VER6;
-            ipv6_cpy(info.address.ip, ne[j].ip);
-            mac_copy(info.mac, ne[j].mac);
+            ipv6_cpy(info.address.ip, entries.ne[j].ip);
+            mac_copy(info.mac, entries.ne[j].mac);
             if (buffer_write_lim(b, (const char*)&info, sizeof(info)) != sizeof(info)) return false;
         }
     }
@@ -651,18 +651,10 @@ static int32_t net_ctrl_neigh_set(const net_ctrl_attrs_t* a, bool add) {
     if (!NET_CTRL_HAS(a, NET_CTRL_EXT_ADDRESS) || !NET_CTRL_HAS(a, NET_CTRL_EXT_MAC)) return SOCK_ERR_INVAL;
     l2_interface_t* l2 = net_ctrl_l2_from_attrs(a);
     if (!l2 || l2->link_kind == NET_LINK_LOOPBACK) return SOCK_ERR_INVAL;
-    bool exists = false;
     if (a->address.ver == IP_VER4) {
         uint32_t ip = 0;
         memcpy(&ip, a->address.ip, sizeof(ip));
-        arp_entry_t ae[ARP_TABLE_MAX];
-        uint32_t n = arp_table_dump_for_l2(l2->ifindex, ae, ARP_TABLE_MAX);
-        for (uint32_t i = 0; i < n; i++) {
-            if (ae[i].ip == ip) {
-                exists = true;
-                break;
-            }
-        }
+        bool exists = arp_table_contains_for_l2(l2->ifindex, ip);
         if (add && exists) return SOCK_ERR_EXIST;
         if (!add && !exists) return SOCK_ERR_NOT_FOUND;
         if (!l2_prepare_arp(l2->ifindex)) return SOCK_ERR_SYS;
@@ -671,14 +663,7 @@ static int32_t net_ctrl_neigh_set(const net_ctrl_attrs_t* a, bool add) {
         return SOCK_OK;
     }
     if (a->address.ver == IP_VER6) {
-        ndp_entry_t ne[NDP_TABLE_MAX];
-        uint32_t n = ndp_table_dump_for_l2(l2->ifindex, ne, NDP_TABLE_MAX);
-        for (uint32_t i = 0; i < n; i++) {
-            if (ipv6_cmp(ne[i].ip, a->address.ip) == 0) {
-                exists = true;
-                break;
-            }
-        }
+        bool exists = ndp_table_contains_for_l2(l2->ifindex, a->address.ip);
         if (add && exists) return SOCK_ERR_EXIST;
         if (!add && !exists) return SOCK_ERR_NOT_FOUND;
         if (!l2_prepare_ndp(l2->ifindex)) return SOCK_ERR_SYS;

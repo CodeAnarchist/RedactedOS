@@ -1,26 +1,26 @@
 #include "tcp_internal.h"
+#include "exceptions/irq.h"
 #include "networking/transport_layer/socket_bind.h"
 #include "networking/transport_layer/csocket_tcp.h"
 #include "networking/transport_layer/trans_utils.h"
 #include "networking/interface_manager.h"
-#include "networking/internet_layer/ipv4.h"
-#include "networking/internet_layer/ipv6.h"
 #include "networking/internet_layer/ipv4_utils.h"
 #include "networking/internet_layer/ipv6_utils.h"
 #include "networking/firewall.h"
 #include "std/memory.h"
-#include "math/rng.h"
-#include "random/random.h"
 #include "syscalls/syscalls.h"
 
 static void tcp_set_send_window(tcp_flow_t *flow, uint32_t wnd, uint32_t seq, uint32_t ack) {
     if (!flow) return;
 
+    irq_flags_t irq = irq_save_disable();
     flow->tx.snd_wnd = wnd;
     if (wnd > flow->tx.snd_wnd_max) flow->tx.snd_wnd_max = wnd;
     flow->tx.snd_wl1 = seq;
     flow->tx.snd_wl2 = ack;
     if (wnd) tcp_persist_reset(flow);
+    tcp_uto_update_zero_window(flow);
+    irq_restore(irq);
 }
 
 static void tcp_note_dsack(tcp_flow_t *flow, uint32_t left, uint32_t right) {
@@ -34,6 +34,11 @@ static void tcp_consume_fin(tcp_flow_t *flow) {
     if (!flow) return;
 
     flow->rx.fin_pending = 0;
+    tcp_account_ooo_remove(flow->rx.rcv_ooo_used, flow->rx.reass_count);
+    flow->rx.rcv_ooo_used = 0;
+    flow->rx.reass_count = 0;
+    flow->rx.sack_recent_left = 0;
+    flow->rx.sack_recent_right = 0;
     flow->rx.rcv_nxt++;
     flow->base.ctx.ack = flow->rx.rcv_nxt;
 
@@ -84,11 +89,11 @@ static bool tcp_reass_drain_inseq(tcp_flow_t *flow) {
     bool advanced = false;
     if (!tcp_reass_count_ok(flow)) return false;
 
-    for(;;){
+    while (!flow->rx.fin_pending || TCP_SEQ_LT(flow->rx.rcv_nxt, flow->rx.fin_seq)) {
         int32_t idx = -1;
 
         for (int32_t i = 0; i < flow->rx.reass_count; i++){
-            if (flow->rx.reass[i].seq != flow->rx.rcv_nxt) continue;
+            if (TCP_SEQ_GT(flow->rx.reass[i].seq, flow->rx.rcv_nxt)) continue;
             idx = i;
             break;
         }
@@ -101,11 +106,14 @@ static bool tcp_reass_drain_inseq(tcp_flow_t *flow) {
             continue;
         }
 
+        if (flow->rx.fin_pending && TCP_SEQ_GT(end, flow->rx.fin_seq)) end = flow->rx.fin_seq;
         flow->rx.rcv_nxt = end;
         flow->rx.rcv_data_nxt = end;
+        if (flow->base.orphaned) flow->rx.rcv_base += (uint32_t)(end - flow->rx.rcv_base);
         flow->base.ctx.ack = flow->rx.rcv_nxt;
         tcp_reass_remove(flow, idx);
         advanced = true;
+        if (flow->rx.fin_pending && flow->rx.rcv_nxt == flow->rx.fin_seq) break;
     }
 
     if (advanced) tcp_update_adv_wnd(flow, 1);
@@ -118,6 +126,7 @@ int64_t tcp_flow_read(tcp_data *flow_ctx, void *buf, uint64_t len) {
     tcp_flow_t *flow = tcp_flow_from_ctx(flow_ctx);
     if (!flow) return TCP_DISCONNECT;
 
+    irq_flags_t irq = irq_save_disable();
     int64_t rc = 0;
     if (!flow->rx.rcv_buf || !flow->rx.rcv_wnd_max) rc = flow->base.state == TCP_STATE_CLOSED ? TCP_DISCONNECT : 0;
     else if (TCP_SEQ_LT(flow->rx.rcv_data_nxt, flow->rx.rcv_base)) rc = flow->base.state == TCP_STATE_CLOSED ? TCP_DISCONNECT : 0;
@@ -145,12 +154,21 @@ int64_t tcp_flow_read(tcp_data *flow_ctx, void *buf, uint64_t len) {
         }
     }
 
-    if (rc > 0) {
+    if (rc > 0 && (flow->base.state == TCP_TIME_WAIT || flow->base.state == TCP_STATE_CLOSED)) {
+        if ((uint32_t)flow->rx.rcv_base == flow->rx.rcv_data_nxt) {
+            tcp_free_rx_buffer(flow);
+            if (flow->base.state == TCP_STATE_CLOSED) tcp_free_flow(flow, false);
+        }
+    } else if (rc > 0) {
         uint32_t old_edge = flow->rx.rcv_adv_edge;
         uint16_t old_adv_field = flow->base.ctx.window;
         uint32_t old_nxt = flow->rx.rcv_nxt;
 
         bool advanced = tcp_reass_drain_inseq(flow);
+        if (flow->rx.fin_pending && flow->rx.fin_seq == flow->rx.rcv_nxt) {
+            tcp_consume_fin(flow);
+            advanced = true;
+        }
         if (!advanced) tcp_update_adv_wnd(flow, 1);
 
         if (flow->base.state != TCP_STATE_CLOSED && flow->base.state != TCP_TIME_WAIT) {
@@ -161,9 +179,10 @@ int64_t tcp_flow_read(tcp_data *flow_ctx, void *buf, uint64_t len) {
 
             uint32_t delta = TCP_SEQ_GT(flow->rx.rcv_adv_edge, old_edge) ? flow->rx.rcv_adv_edge - old_edge : 0;
             if (advanced || flow->rx.rcv_nxt != old_nxt || (!old_adv_field && flow->base.ctx.window) || delta >= threshold) tcp_send_ack_now(flow);
-        }
+        } else if (advanced && flow->base.state == TCP_TIME_WAIT) tcp_send_ack_now(flow);
     }
 
+    irq_restore(irq);
     tcp_flow_put(flow);
     return rc;
 }
@@ -183,13 +202,8 @@ bool tcp_flow_recv_closed(tcp_data *flow_ctx) {
     tcp_flow_t *flow = tcp_flow_from_ctx(flow_ctx);
     if (!flow) return true;
 
-    bool closed = false;
-    if (flow->base.state == TCP_STATE_CLOSED || flow->base.state == TCP_TIME_WAIT) closed = true;
-    else if (flow->base.state == TCP_CLOSE_WAIT) {
-        if (!flow->rx.rcv_buf || !flow->rx.rcv_wnd_max) closed = true;
-        else if (TCP_SEQ_LT(flow->rx.rcv_data_nxt, flow->rx.rcv_base)) closed = true;
-        else closed = flow->rx.rcv_data_nxt == flow->rx.rcv_base;
-    }
+    bool closed = flow->base.state == TCP_STATE_CLOSED || flow->base.state == TCP_TIME_WAIT || flow->base.state == TCP_CLOSE_WAIT || flow->base.state == TCP_CLOSING || flow->base.state == TCP_LAST_ACK;
+    if (closed) closed = !flow->rx.rcv_buf || !TCP_SEQ_GT(flow->rx.rcv_data_nxt, flow->rx.rcv_base);
 
     tcp_flow_put(flow);
     return closed;
@@ -714,23 +728,23 @@ static void tcp_cc_on_dupack(tcp_flow_t *f) {
     }
 }
 
-void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_addr, l3_id_t l3_id, netpkt_t* pkt) {
-    if (!pkt) return;
+l4_input_result_t tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_addr, l3_id_t l3_id, netpkt_t* pkt) {
+    if (!pkt) return L4_INPUT_DROP;
     if (!src_ip_addr || !dst_ip_addr || (ipver != IP_VER4 && ipver != IP_VER6)) {
         netpkt_unref(pkt);
-        return;
+        return L4_INPUT_DROP;
     }
     const uint8_t* segment = (const uint8_t*)netpkt_data(pkt);
     uint32_t len = netpkt_len(pkt);
-    if (len < sizeof(tcp_hdr_t)) {
+    if (len < sizeof(tcp_hdr_t) || len > UINT16_MAX) {
         netpkt_unref(pkt);
-        return;
+        return L4_INPUT_DROP;
     }
 
     tcp_hdr_t hdr;
     if (!netpkt_copyout(pkt, 0, &hdr, sizeof(hdr))) {
         netpkt_unref(pkt);
-        return;
+        return L4_INPUT_DROP;
     }
 
     if (ipver == IP_VER4) {
@@ -740,12 +754,12 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
         memcpy(&dst_ip, dst_ip_addr, sizeof(dst_ip));
         if (tcp_checksum_ipv4((const void*)segment, (uint16_t)len, src_ip, dst_ip) != 0) {
             netpkt_unref(pkt);
-            return;
+            return L4_INPUT_DROP;
         }
     } else {
         if (tcp_checksum_ipv6((const void*)segment, (uint16_t)len, (const uint8_t *)src_ip_addr, (const uint8_t *)dst_ip_addr) != 0) {
             netpkt_unref(pkt);
-            return;
+            return L4_INPUT_DROP;
         }
     }
 
@@ -760,7 +774,7 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
     uint8_t hdr_len = (uint8_t)((hdr.data_offset_reserved >> 4) * 4);
     if (hdr_len < sizeof(tcp_hdr_t) || len < hdr_len) {
         netpkt_unref(pkt);
-        return;
+        return L4_INPUT_DROP;
     }
 
     uint32_t data_len = len - hdr_len;
@@ -770,7 +784,7 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
     uint32_t parsed_opts_len = (uint32_t)(hdr_len > sizeof(tcp_hdr_t) ? hdr_len - sizeof(tcp_hdr_t) : 0);
     if (parsed_opts_len && !netpkt_copyout(pkt, sizeof(tcp_hdr_t), parsed_opts_buf, parsed_opts_len)) {
         netpkt_unref(pkt);
-        return;
+        return L4_INPUT_DROP;
     }
     tcp_parse_options(parsed_opts_len ? parsed_opts_buf : NULL, parsed_opts_len, &parsed_opts);
 
@@ -779,11 +793,11 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
     uint8_t ifx = 0;
     uint32_t l3_generation = 0;
     if (ipver == IP_VER4) {
-        l3_ipv4_interface_t *v4 = l3_ipv4_find_by_id(l3_id);
+        l3_ipv4_interface_t *v4 = l3_v4(l3_id);
         if (!v4 || !v4->l2) {
             if (flow) tcp_flow_put(flow);
             netpkt_unref(pkt);
-            return;
+            return L4_INPUT_DROP;
         }
         uint32_t src_ip = 0;
         uint32_t dst_ip = 0;
@@ -794,21 +808,21 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
         if (src_invalid || dst_invalid) {
             if (flow) tcp_flow_put(flow);
             netpkt_unref(pkt);
-            return;
+            return L4_INPUT_DROP;
         }
         ifx = v4->l2->ifindex;
         l3_generation = v4->generation;
     } else {
-        l3_ipv6_interface_t *v6 = l3_ipv6_find_by_id(l3_id);
-        if (!v6 || !v6->l2) {
+        l3_ipv6_interface_t *v6 = l3_v6(l3_id);
+        if (!ipv6_l3_is_ready(v6)) {
             if (flow) tcp_flow_put(flow);
             netpkt_unref(pkt);
-            return;
+            return L4_INPUT_DROP;
         }
         if (ipv6_is_unspecified((const uint8_t*)dst_ip_addr) || ipv6_is_multicast((const uint8_t*)dst_ip_addr) || ipv6_is_unspecified((const uint8_t*)src_ip_addr) || ipv6_is_multicast((const uint8_t*)src_ip_addr)) {
             if (flow) tcp_flow_put(flow);
             netpkt_unref(pkt);
-            return;
+            return L4_INPUT_DROP;
         }
         ifx = v6->l2->ifindex;
         l3_generation = v6->generation;
@@ -816,38 +830,45 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
 
     if (flow && (flow->base.l3_id != l3_id || !l3_generation || flow->base.l3_generation != l3_generation)) {
         if (flow->base.l3_id == l3_id) {
-            tcp_flow_note_socket_error(flow, SOCK_ERR_NO_ROUTE);
-            tcp_free_flow(flow);
+            if (flow->base.state != TCP_TIME_WAIT) tcp_flow_note_socket_error(flow, SOCK_ERR_NO_ROUTE);
+            tcp_free_flow(flow, flow->base.state == TCP_TIME_WAIT);
         }
         tcp_flow_put(flow);
         flow = NULL;
     }
 
-    if (flow) {
+    if (flow && flow->base.state == TCP_SYN_RECEIVED && flow->reopen && flow->reopen->base.state == TCP_TIME_WAIT &&
+        (flags & (1 << FIN_F)) && !(flags & ((1 << SYN_F) | (1 << RST_F)))  && seq + data_len + 1 == flow->reopen->rx.rcv_nxt) {
+        flow->reopen->timer.time_wait_ms = 0;
+        tcp_send_ack_now(flow->reopen);
+        tcp_flow_put(flow);
+        netpkt_unref(pkt);
+        return L4_INPUT_HANDLED;
+    }
+
+    bool initial_syn = (flags & (1u << SYN_F)) && !(flags & ((1u << ACK_F) | (1u << RST_F) | (1u << FIN_F))) && data_len == 0;
+    bool reopen = flow && flow->base.state == TCP_TIME_WAIT && initial_syn && TCP_SEQ_GT(seq, flow->rx.rcv_nxt - 1);
+
+    if (flow && !reopen) {
+        irq_flags_t irq = irq_save_disable();
+        socket_handle_t owner_handle = flow->base.owner_handle;
+        ksocket_t* socket = owner_handle ? socket_core_get(owner_handle) : flow->base.listener;
+        if (socket) {
+            socket->statistics.received_packets++;
+            if (owner_handle) socket_core_put(socket);
+        }
+        irq_restore(irq);
         switch (flow->base.state) {
-            case TCP_TIME_WAIT:
-                if ((flags & (1 << SYN_F)) && !(flags& ((1 << ACK_F) | (1 << RST_F) | (1 << FIN_F))) && data_len == 0) {
-                    ksocket_t* listener = socket_bind_lookup(PROTO_TCP, ipver, l3_id, ifx, src_ip_addr, src_port, dst_ip_addr, dst_port);
-                    if (listener) {
-                        socket_core_put(listener);
-                        tcp_free_flow(flow);
-                        tcp_flow_put(flow);
-                        flow = NULL;
-                    }
-                }
-
-                break;
-
             case TCP_SYN_RECEIVED:
                 if ((flags & (1 << SYN_F)) && !(flags& ((1 << RST_F) | (1 << FIN_F))) && data_len == 0 && seq+1 == flow->rx.rcv_nxt && (!(flags & (1 << ACK_F)) || (flow->base.active_open && TCP_SEQ_GT(ack, flow->tx.snd_una) && TCP_SEQ_LEQ(ack, flow->tx.snd_nxt)))) {
                     if ((flags & (1 << ACK_F)) && flow->base.active_open && TCP_SEQ_GT(ack, flow->tx.snd_una) && TCP_SEQ_LEQ(ack, flow->tx.snd_nxt)) {
                         if (!tcp_prepare_rcv_buffer(flow)) {
                             tcp_send_reset(l3_id, ipver, dst_ip_addr, src_ip_addr, dst_port, src_port, ack, 0, false);
                             tcp_flow_note_socket_error(flow, SOCK_ERR_SYS);
-                            tcp_free_flow(flow);
+                            tcp_free_flow(flow, false);
                             tcp_flow_put(flow);
                             netpkt_unref(pkt);
-                            return;
+                            return L4_INPUT_HANDLED;
                         }
 
                         bool syn_retransmitted = tcp_acknowledge_segments(flow, ack);
@@ -859,8 +880,7 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
                         flow->base.ctx.flags = 0;
                         flow->base.state = TCP_ESTABLISHED;
                         flow->base.active_open = 0;
-                        flow->timer.keepalive_idle_ms = 0;
-                        flow->timer.keepalive_probes = 0;
+                        tcp_keepalive_reset(flow);
                         flow->timer.delayed_ack_pending = 0;
                         flow->timer.delayed_ack_timer_ms = 0;
                         flow->timer.delayed_ack_bytes = 0;
@@ -876,7 +896,7 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
                     }
                     tcp_flow_put(flow);
                     netpkt_unref(pkt);
-                    return;
+                    return L4_INPUT_HANDLED;
                 }
                 break;
 
@@ -885,21 +905,18 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
         }
     }
 
-    if (!flow){
+    if (!flow || reopen){
+        tcp_flow_t *tw = flow;
         net_l4_endpoint remote = {0};
         make_ep(src_ip_addr, src_port, ipver, &remote);
         if (!firewall_allows(PROTO_TCP, NET_CTRL_FIREWALL_IN, &remote, dst_port, false)) {
+            if (tw) tcp_flow_put(tw);
             netpkt_unref(pkt);
-            return;
+            return L4_INPUT_DROP;
         }
-
-        bool initial_syn = (flags & (1u << SYN_F)) && !(flags & ((1u << ACK_F) | (1u << RST_F) | (1u << FIN_F))) && data_len == 0;
         ksocket_t* listener = socket_bind_lookup(PROTO_TCP, ipver, l3_id, ifx, src_ip_addr, src_port, dst_ip_addr, dst_port);
 
         if (initial_syn && listener){
-            rng_t rng;
-            rng_init_random(&rng);
-
             tcp_admit_result_t syn_admit = tcp_admit_syn(listener, ipver, src_ip_addr);
             if (syn_admit != TCP_ADMIT_OK) {
                 if (syn_admit == TCP_ADMIT_SYN_GLOBAL) tcp_stats.syn_drop_global++;
@@ -908,16 +925,21 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
                 else if (syn_admit == TCP_ADMIT_FLOW_RESERVE) tcp_stats.syn_drop_flow_reserve++;
                 else if (syn_admit == TCP_ADMIT_FLOW_TABLE_FULL) tcp_stats.flow_table_full++;
                 socket_core_put(listener);
+                if (tw) tcp_flow_put(tw);
                 netpkt_unref(pkt);
-                return;
+                return L4_INPUT_DROP;
             }
 
+            irq_flags_t irq = irq_save_disable();
+            listener->statistics.received_packets++;
+            irq_restore(irq);
             const SocketOptions* listener_extra = socket_tcp_options(socket_core_impl(listener));
             tcp_flow_t *nf = tcp_alloc_flow();
             if (!nf) {
                 socket_core_put(listener);
+                if (tw) tcp_flow_put(tw);
                 netpkt_unref(pkt);
-                return;
+                return L4_INPUT_DROP;
             }
             flow = nf;
             flow->base.l3_id = l3_id;
@@ -957,7 +979,8 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
             flow->base.ctx.payload.ptr = 0;
             flow->base.ctx.payload.size = 0;
 
-            uint32_t iss = rng_next32(&rng);
+            uint32_t iss = tcp_gen_isn(flow);
+            if (tw && !TCP_SEQ_GT(iss, tw->tx.snd_nxt)) iss = tw->tx.snd_nxt + 65536u + (iss & 0x3fffffffu);
 
             flow->base.ctx.sequence = iss;
             flow->tx.snd_una = iss;
@@ -1007,10 +1030,11 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
 
             tcp_tx_seg_t *seg = tcp_alloc_tx_seg(flow, 0);
             if (!seg) {
-                tcp_free_flow(flow);
+                if (tw) tcp_flow_put(tw);
+                tcp_free_flow(flow, false);
                 tcp_flow_put(flow);
                 netpkt_unref(pkt);
-                return;
+                return L4_INPUT_DROP;
             }
 
             seg->syn = 1;
@@ -1029,18 +1053,36 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
             seg->opts_len = tcp_build_syn_options(seg->opts, (uint16_t)flow->tx.advertised_mss, flow->tx.ws_ok ? flow->tx.ws_send : 0xff, flow->tx.sack_ok);
             flow->tx.snd_nxt = iss + 1;
             flow->base.ctx.sequence = flow->tx.snd_nxt;
-            if (!tcp_active_insert_flow(flow) || !tcp_send_from_seg(flow, seg)) {
-                tcp_free_flow(flow);
+            bool inserted;
+            if (tw) {
+                irq = irq_save_disable();
+                inserted = tw->base.retired || (tw->base.state == TCP_TIME_WAIT && TCP_SEQ_GT(seq, tw->rx.rcv_nxt - 1) && !socket_core_is_closing(flow->base.listener));
+                if (inserted) {
+                    flow->reopen = tw;
+                    inserted = tcp_active_insert_flow(flow);
+                }
+                irq_restore(irq);
+                if (!flow->reopen) tcp_flow_put(tw);
+            } else inserted = tcp_active_insert_flow(flow);
+
+            if (!inserted || !tcp_send_from_seg(flow, seg)) {
+                tcp_free_flow(flow, false);
                 tcp_flow_put(flow);
                 netpkt_unref(pkt);
-                return;
+                return L4_INPUT_DROP;
             }
             tcp_flow_put(flow);
             netpkt_unref(pkt);
-            return;
+            return L4_INPUT_HANDLED;
         }
 
         if (listener) socket_core_put(listener);
+        if (tw) {
+            if (!tw->base.retired && tw->base.state == TCP_TIME_WAIT) tcp_send_ack_now(tw);
+            tcp_flow_put(tw);
+            netpkt_unref(pkt);
+            return L4_INPUT_HANDLED;
+        }
         if (!(flags & (1u << RST_F))){
             if (flags & (1u << ACK_F)){
                 tcp_send_reset(l3_id, ipver, dst_ip_addr, src_ip_addr, dst_port, src_port, ack, 0, false);
@@ -1055,7 +1097,7 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
         }
 
         netpkt_unref(pkt);
-        return;
+        return L4_INPUT_HANDLED;
     }
 
     uint8_t fin = (flags & (1 << FIN_F)) ? 1 : 0;
@@ -1067,7 +1109,7 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
             if (flags & (1u << RST_F)) {
                 tcp_flow_put(flow);
                 netpkt_unref(pkt);
-                return;
+                return L4_INPUT_HANDLED;
             }
 
             if ((flags & (1u << FIN_F)) && seq + data_len + 1 == flow->rx.rcv_nxt) flow->timer.time_wait_ms = 0;
@@ -1075,7 +1117,7 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
 
             tcp_flow_put(flow);
             netpkt_unref(pkt);
-            return;
+            return L4_INPUT_HANDLED;
 
         case TCP_SYN_SENT: {
             bool ack_set = (flags & (1u << ACK_F)) != 0;
@@ -1086,7 +1128,7 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
                     if (!(flags & (1u << RST_F))) tcp_send_reset(l3_id, ipver, dst_ip_addr, src_ip_addr, dst_port, src_port, ack, 0, false);
                     tcp_flow_put(flow);
                     netpkt_unref(pkt);
-                    return;
+                    return L4_INPUT_HANDLED;
                 }
                 ack_acceptable = true;
             }
@@ -1094,21 +1136,20 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
             if (flags & (1u << RST_F)) {
                 if (ack_acceptable) {
                     tcp_flow_note_socket_error(flow, SOCK_ERR_CONN_REFUSED);
-                    tcp_free_flow(flow);
+                    tcp_free_flow(flow, false);
                 }
                 tcp_flow_put(flow);
                 netpkt_unref(pkt);
-                return;
+                return L4_INPUT_HANDLED;
             }
 
             if (!(flags & (1u << SYN_F))) {
                 tcp_flow_put(flow);
                 netpkt_unref(pkt);
-                return;
+                return L4_INPUT_HANDLED;
             }
 
-            flow->timer.keepalive_idle_ms = 0;
-            flow->timer.keepalive_probes = 0;
+            tcp_keepalive_reset(flow);
             flow->base.ctx.ack = seq + 1;
             flow->rx.rcv_nxt = seq + 1;
             flow->rx.rcv_base = flow->rx.rcv_nxt;
@@ -1146,16 +1187,16 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
                 }
                 tcp_flow_put(flow);
                 netpkt_unref(pkt);
-                return;
+                return L4_INPUT_HANDLED;
             }
 
             if (!tcp_prepare_rcv_buffer(flow)) {
                 tcp_send_reset(l3_id, ipver, dst_ip_addr, src_ip_addr, dst_port, src_port, ack, 0, false);
                 tcp_flow_note_socket_error(flow, SOCK_ERR_SYS);
-                tcp_free_flow(flow);
+                tcp_free_flow(flow, false);
                 tcp_flow_put(flow);
                 netpkt_unref(pkt);
-                return;
+                return L4_INPUT_HANDLED;
             }
             bool syn_retransmitted = tcp_acknowledge_segments(flow, ack);
             if (syn_retransmitted && !flow->tx.rtt_valid && flow->tx.rto < TCP_SYN_DATA_RTO) flow->tx.rto = TCP_SYN_DATA_RTO;
@@ -1174,7 +1215,7 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
             if (!data_len && !fin) {
                 tcp_flow_put(flow);
                 netpkt_unref(pkt);
-                return;
+                return L4_INPUT_HANDLED;
             }
 
             seg_seq = seq + 1;
@@ -1182,7 +1223,7 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
                 tcp_send_ack_now(flow);
                 tcp_flow_put(flow);
                 netpkt_unref(pkt);
-                return;
+                return L4_INPUT_HANDLED;
             }
 
             handshake_ack_processed = true;
@@ -1196,57 +1237,56 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
             if (flags & (1u << RST_F)) {
                 if (seq == flow->rx.rcv_nxt) { 
                     tcp_flow_note_socket_error(flow, SOCK_ERR_CONN_RESET);
-                    tcp_free_flow(flow);
+                    tcp_free_flow(flow, false);
                 }
                 else if (tcp_segment_acceptable(flow, seq, 0)) tcp_send_challenge_ack(flow);
                 tcp_flow_put(flow);
                 netpkt_unref(pkt);
-                return;
+                return L4_INPUT_HANDLED;
             }
 
             if (flags & (1u << SYN_F)) {
                 tcp_send_challenge_ack(flow);
                 tcp_flow_put(flow);
                 netpkt_unref(pkt);
-                return;
+                return L4_INPUT_HANDLED;
             }
 
             if (!seq_acceptable) {
                 tcp_send_ack_now(flow);
                 tcp_flow_put(flow);
                 netpkt_unref(pkt);
-                return;
+                return L4_INPUT_HANDLED;
             }
 
             if (!(flags & (1u << ACK_F))) {
                 tcp_flow_put(flow);
                 netpkt_unref(pkt);
-                return;
+                return L4_INPUT_HANDLED;
             }
 
             if (TCP_SEQ_LEQ(ack, flow->tx.snd_una) || TCP_SEQ_GT(ack, flow->tx.snd_nxt)) {
                 tcp_send_reset(l3_id, ipver, dst_ip_addr, src_ip_addr, dst_port, src_port, ack, 0, false);
                 tcp_flow_put(flow);
                 netpkt_unref(pkt);
-                return;
+                return L4_INPUT_HANDLED;
             }
 
-            flow->timer.keepalive_idle_ms = 0;
-            flow->timer.keepalive_probes = 0;
+            tcp_keepalive_reset(flow);
 
             if (!tcp_prepare_rcv_buffer(flow)) {
                 if (!flow->base.active_open) {
                     tcp_flow_put(flow);
                     netpkt_unref(pkt);
-                    return;
+                    return L4_INPUT_DROP;
                 }
 
                 tcp_send_reset(l3_id, ipver, dst_ip_addr, src_ip_addr, dst_port, src_port, 0, flow->base.ctx.ack, true);
                 tcp_flow_note_socket_error(flow, SOCK_ERR_SYS);
-                tcp_free_flow(flow);
+                tcp_free_flow(flow, false);
                 tcp_flow_put(flow);
                 netpkt_unref(pkt);
-                return;
+                return L4_INPUT_HANDLED;
             }
 
             if (!flow->base.active_open) {
@@ -1264,7 +1304,7 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
                         }
                         tcp_flow_put(flow);
                         netpkt_unref(pkt);
-                        return;
+                        return L4_INPUT_DROP;
                     }
 
                     tcp_hdr_t rst_hdr;
@@ -1278,16 +1318,22 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
 
                     (void)tcp_send_flow_segment(flow, &rst_hdr, NULL, 0, NULL, 0);
 
-                    tcp_free_flow(flow);
+                    tcp_free_flow(flow, false);
                     tcp_flow_put(flow);
                     netpkt_unref(pkt);
-                    return;
+                    return L4_INPUT_HANDLED;
                 }
 
-                if (flow->base.listener) {
-                    socket_core_put(flow->base.listener);
-                    flow->base.listener = NULL;
+                irq_flags_t irq = irq_save_disable();
+                ksocket_t* listener = flow->base.listener;
+                flow->base.listener = NULL;
+                if (listener) socket_core_put(listener);
+                if (flow->reopen) {
+                    if (flow->reopen->base.state == TCP_TIME_WAIT) tcp_free_flow(flow->reopen, true);
+                    tcp_flow_put(flow->reopen);
+                    flow->reopen = NULL;
                 }
+                irq_restore(irq);
             }
 
             bool syn_retransmitted_recv = tcp_acknowledge_segments(flow, ack);
@@ -1310,7 +1356,7 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
             if (!data_len && !fin) {
                 tcp_flow_put(flow);
                 netpkt_unref(pkt);
-                return;
+                return L4_INPUT_HANDLED;
             }
 
             handshake_ack_processed = true;
@@ -1327,19 +1373,19 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
         if (flags & (1u << RST_F)){
             if (seq == flow->rx.rcv_nxt) {
                 tcp_flow_note_socket_error(flow, SOCK_ERR_CONN_RESET);
-                tcp_free_flow(flow);
+                tcp_free_flow(flow, false);
             }
             else if (tcp_segment_acceptable(flow, seq, 0)) tcp_send_challenge_ack(flow);
             tcp_flow_put(flow);
             netpkt_unref(pkt);
-            return;
+            return L4_INPUT_HANDLED;
         }
 
         if (flags & (1u << SYN_F)) {
             tcp_send_challenge_ack(flow);
             tcp_flow_put(flow);
             netpkt_unref(pkt);
-            return;
+            return L4_INPUT_HANDLED;
         }
 
         if (!tcp_segment_acceptable(flow, seq, seg_len)) {
@@ -1351,24 +1397,23 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
             tcp_send_ack_now(flow);
             tcp_flow_put(flow);
             netpkt_unref(pkt);
-            return;
+            return L4_INPUT_HANDLED;
         }
 
         if (!(flags & (1u << ACK_F))) {
             tcp_flow_put(flow);
             netpkt_unref(pkt);
-            return;
+            return L4_INPUT_HANDLED;
         }
 
         if (TCP_SEQ_GT(ack, flow->tx.snd_nxt)) {
             tcp_send_ack_now(flow);
             tcp_flow_put(flow);
             netpkt_unref(pkt);
-            return;
+            return L4_INPUT_HANDLED;
         }
 
-        flow->timer.keepalive_idle_ms = 0;
-        flow->timer.keepalive_probes = 0;
+        tcp_keepalive_reset(flow);
         uint32_t old_wnd = flow->tx.snd_wnd;
         uint32_t new_wnd = window;
         if (flow->tx.ws_ok && flow->tx.ws_recv) new_wnd <<= flow->tx.ws_recv;
@@ -1377,9 +1422,12 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
         }
 
         if (TCP_SEQ_GT(ack, flow->tx.snd_una)) {
+            irq_flags_t irq = irq_save_disable();
             uint32_t prev_una = flow->tx.snd_una;
 
             flow->tx.snd_una = ack;
+            tcp_uto_update_zero_window(flow);
+            irq_restore(irq);
             flow->base.ctx.ack_received = ack;
             flow->tx.dup_acks = 0;
             bool syn_retransmitted = tcp_acknowledge_segments(flow, ack);
@@ -1405,12 +1453,12 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
                 tcp_enter_time_wait(flow);
                 tcp_flow_put(flow);
                 netpkt_unref(pkt);
-                return;
+                return L4_INPUT_HANDLED;
             } else if (flow->base.state == TCP_LAST_ACK && TCP_SEQ_GEQ(ack, flow->base.ctx.expected_ack)) {
-                tcp_free_flow(flow);
+                tcp_free_flow(flow, true);
                 tcp_flow_put(flow);
                 netpkt_unref(pkt);
-                return;
+                return L4_INPUT_HANDLED;
             }
         } else {
             bool sack_changed = flow->tx.sack_ok && parsed_opts.sack_count && tcp_apply_sack_blocks(flow, &parsed_opts);
@@ -1455,6 +1503,14 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
         if (flow->tx.fin_tx_pending) tcp_daemon_kick();
     }
 
+    irq_flags_t rx_irq = irq_save_disable();
+    if (flow->base.retired || flow->base.state == TCP_STATE_CLOSED || flow->base.state == TCP_TIME_WAIT) {
+        irq_restore(rx_irq);
+        tcp_flow_put(flow);
+        netpkt_unref(pkt);
+        return L4_INPUT_HANDLED;
+    }
+
     bool need_ack = false;
     bool ack_immediate = false;
     uint32_t delayed_ack_bytes = 0;
@@ -1468,7 +1524,15 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
         uint8_t had_reass = flow->rx.reass_count ? 1 : 0;
         uint32_t fin_seq = seg_seq + orig_data_len;
         uint32_t orig_end = seg_seq + orig_data_len + (fin ? 1u : 0u);
-        bool discard_payload = flow->base.state == TCP_FIN_WAIT_1 || flow->base.state == TCP_FIN_WAIT_2 || flow->base.state == TCP_CLOSING || flow->base.state == TCP_LAST_ACK || flow->base.state == TCP_TIME_WAIT;
+        bool discard_payload = flow->base.orphaned;
+        if (flow->base.state == TCP_CLOSE_WAIT || flow->base.state == TCP_CLOSING || flow->base.state == TCP_LAST_ACK) {
+            tcp_send_ack_now(flow);
+            irq_restore(rx_irq);
+            tcp_flow_put(flow);
+            netpkt_unref(pkt);
+            return L4_INPUT_HANDLED;
+        }
+        if (flow->rx.fin_pending && TCP_SEQ_LT(flow->rx.fin_seq, wnd_end)) wnd_end = flow->rx.fin_seq+1;
 
         if (orig_data_len && TCP_SEQ_LT(seg_seq, rcv_nxt)) {
             uint32_t duplicate_right = seg_seq + orig_data_len;
@@ -1500,8 +1564,9 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
             }
 
             if (data_len) {
-                if (TCP_SEQ_GEQ(seg_seq, wnd_end)) data_len = 0;
-                else if (TCP_SEQ_GT(seg_seq + data_len, wnd_end)) data_len = wnd_end - seg_seq;
+                uint32_t data_end = flow->rx.fin_pending ? flow->rx.fin_seq : wnd_end;
+                if (TCP_SEQ_GEQ(seg_seq, data_end)) data_len = 0;
+                else if (TCP_SEQ_GT(seg_seq + data_len, data_end)) data_len = data_end - seg_seq;
             }
 
             if (!data_len && !fin_in){
@@ -1511,7 +1576,9 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
                 if (data_len){
                     uint32_t offer = data_len;
                     uint32_t right_edge = flow->rx.rcv_adv_edge;
-                    uint32_t hard_edge = flow->rx.rcv_buf && flow->rx.rcv_wnd_max ? flow->rx.rcv_base + flow->rx.rcv_wnd_max : flow->rx.rcv_nxt;
+                    uint32_t cap = flow->rx.rcv_wnd_max;
+                    uint64_t base = flow->rx.rcv_base;
+                    uint32_t hard_edge = flow->rx.rcv_buf && cap ? base + cap : flow->rx.rcv_nxt;
                     if (TCP_SEQ_GT(right_edge, hard_edge)) right_edge = hard_edge;
                     if (TCP_SEQ_GEQ(seg_seq, right_edge)) offer = 0;
                     else if (TCP_SEQ_GT(seg_seq + offer, right_edge)) offer = right_edge - seg_seq;
@@ -1519,10 +1586,9 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
                     uint32_t accepted = 0;
                     uint32_t stored = 0;
                     if (offer && discard_payload) accepted = offer;
-                    else if (offer && flow->rx.rcv_buf && flow->rx.rcv_wnd_max) {
+                    else if (offer && flow->rx.rcv_buf && cap) {
                         uint8_t *rx = (uint8_t *)flow->rx.rcv_buf;
-                        uint32_t cap = flow->rx.rcv_wnd_max;
-                        uint32_t pos = seg_seq % cap;
+                        uint32_t pos = TCP_RX_POS(base, seg_seq, cap);
                         uint32_t first = cap - pos;
 
                         if (first > offer) first = offer;
@@ -1536,9 +1602,13 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
                     if (accepted) {
                         flow->rx.rcv_nxt += accepted;
                         if (stored) flow->rx.rcv_data_nxt = flow->rx.rcv_nxt;
+                        else if (discard_payload) {
+                            flow->rx.rcv_base += (uint32_t)(flow->rx.rcv_nxt - flow->rx.rcv_base);
+                            flow->rx.rcv_data_nxt = flow->rx.rcv_nxt;
+                        }
                         flow->base.ctx.ack = flow->rx.rcv_nxt;
                         delayed_ack_bytes = accepted;
-                    } else if (data_len) {
+                    } else {
                         tcp_update_adv_wnd(flow, 1);
                         ack_immediate = true;
                     }
@@ -1551,8 +1621,8 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
                         tcp_consume_fin(flow);
                         ack_immediate = true;
                     } else {
+                        if (!flow->rx.fin_pending || TCP_SEQ_LT(fin_seq, flow->rx.fin_seq)) flow->rx.fin_seq = fin_seq;
                         flow->rx.fin_pending = 1;
-                        flow->rx.fin_seq = fin_seq;
                     }
                 }
 
@@ -1569,6 +1639,8 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
                 need_ack = true;
             } else {
                 if (!discard_payload && data_len && flow->rx.rcv_buf && flow->rx.rcv_wnd_max) {
+                    uint32_t cap = flow->rx.rcv_wnd_max;
+                    uint64_t base = flow->rx.rcv_base;
                     uint32_t ooo_seq = seg_seq;
                     uint32_t ooo_data = payload;
                     uint32_t ooo_len = data_len;
@@ -1585,7 +1657,7 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
 
                     if (ooo_len) {
                         uint32_t right_edge = flow->rx.rcv_adv_edge;
-                        uint32_t hard_edge = flow->rx.rcv_base + flow->rx.rcv_wnd_max;
+                        uint32_t hard_edge = base + cap;
                         if (TCP_SEQ_GT(right_edge, hard_edge)) right_edge = hard_edge;
                         if (TCP_SEQ_GEQ(ooo_seq, right_edge)) ooo_len = 0;
                         else if (TCP_SEQ_GT(ooo_seq + ooo_len, right_edge)) ooo_len = right_edge - ooo_seq;
@@ -1640,8 +1712,7 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
 
                         if (!covered && ooo_len) {
                             uint8_t *rx = (uint8_t *)flow->rx.rcv_buf;
-                            uint32_t cap = flow->rx.rcv_wnd_max;
-                            uint32_t pos = start % cap;
+                            uint32_t pos = TCP_RX_POS(base, start, cap);
                             uint32_t first = cap - pos;
                             bool copied = true;
 
@@ -1682,8 +1753,8 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
                 }
 
                 if (fin_in){
+                    if (!flow->rx.fin_pending || TCP_SEQ_LT(fin_seq, flow->rx.fin_seq)) flow->rx.fin_seq = fin_seq;
                     flow->rx.fin_pending = 1;
-                    flow->rx.fin_seq = fin_seq;
                 }
 
                 need_ack = true;
@@ -1711,6 +1782,8 @@ void tcp_input(ip_version_t ipver, const void *src_ip_addr, const void *dst_ip_a
             }
         }
     }
+    irq_restore(rx_irq);
     tcp_flow_put(flow);
     netpkt_unref(pkt);
+    return L4_INPUT_HANDLED;
 }

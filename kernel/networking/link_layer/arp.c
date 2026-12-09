@@ -187,6 +187,12 @@ bool arp_table_get_for_l2(uint8_t ifindex, uint32_t ip, uint8_t mac_out[MAC_ADDR
     return false;
 }
 
+bool arp_table_contains_for_l2(uint8_t ifindex, uint32_t ip) {
+    l2_interface_t* l2 = l2_interface_find_by_index(ifindex);
+    arp_table_t* t = l2 ? (arp_table_t*)l2->arp_table : NULL;
+    return arp_find_slot(t, ip) >= 0;
+}
+
 bool arp_table_delete_for_l2(uint8_t ifindex, uint32_t ip) {
     l2_interface_t* l2 = l2_interface_find_by_index(ifindex);
     arp_table_t* t = l2 ? (arp_table_t*)l2->arp_table : NULL;
@@ -227,7 +233,8 @@ static void arp_table_tick_for_l2(uint8_t ifindex, uint32_t ms) {
     l2_interface_t* l2 = l2_interface_find_by_index(ifindex);
     arp_table_t* t = l2 ? (arp_table_t*)l2->arp_table : NULL;
     if (!t) return;
-    if (t->announce_left) {
+    bool operational = l2_interface_is_operational(l2);
+    if (operational && t->announce_left) {
         if (t->announce_timer_ms > ms) t->announce_timer_ms -= ms;
         else {
             t->announce_timer_ms = 0;
@@ -247,6 +254,12 @@ static void arp_table_tick_for_l2(uint8_t ifindex, uint32_t ms) {
         if (e->state == ARP_STATE_UNUSED || e->static_entry) continue;
 
         if (e->state == ARP_STATE_INCOMPLETE) {
+            if (e->ttl_ms <= ms) {
+                arp_entry_clear(e);
+                continue;
+            }
+            e->ttl_ms -= ms;
+            if (!operational) continue;
             if (e->timer_ms > ms) {
                 e->timer_ms -= ms;
                 continue;
@@ -258,8 +271,7 @@ static void arp_table_tick_for_l2(uint8_t ifindex, uint32_t ms) {
             }
 
             e->timer_ms = ARP_RETRANS_MS;
-            e->probes_sent++;
-            arp_send_request_on(ifindex, pick_spa_for_l2(ifindex, e->ip), e->ip);
+            if (arp_send_request_on(ifindex, pick_spa_for_l2(ifindex, e->ip), e->ip)) e->probes_sent++;
             continue;
         }
 
@@ -326,17 +338,16 @@ bool arp_send_or_queue_on(uint8_t ifindex, uint32_t ip, netpkt_t* pkt) {
     }
 
     e->ip = ip;
+    if (e->state != ARP_STATE_INCOMPLETE) e->ttl_ms = ARP_REACHABLE_MS;
     e->state = ARP_STATE_INCOMPLETE;
-    e->ttl_ms = ARP_REACHABLE_MS;
     e->static_entry = 0;
     e->pending[e->pending_len] = pkt; 
     e->pending_len++;
     e->pending_bytes += len;
 
-    if (!e->probes_sent || !e->timer_ms) {
+    if (!e->timer_ms && e->probes_sent < ARP_MAX_PROBES && l2_interface_is_operational(l2)) {
         e->timer_ms = ARP_RETRANS_MS;
-        e->probes_sent++;
-        arp_send_request_on(ifindex, pick_spa_for_l2(ifindex, ip), ip);
+        if (arp_send_request_on(ifindex, pick_spa_for_l2(ifindex, ip), ip)) e->probes_sent++;
     }
     arp_daemon_kick();
 
@@ -516,7 +527,7 @@ static bool arp_has_timed_work(void) {
         l2_interface_t* l2 = l2_interface_find_by_index(ifindex);
         arp_table_t* t = l2 ? (arp_table_t*)l2->arp_table : NULL;
         if (!t) continue;
-        if (t->announce_left) return true;
+        if (t->announce_left && l2_interface_is_operational(l2)) return true;
 
         for (int i = 0; i < (int)N_ARR(t->entries); i++) {
             arp_entry_t* e = &t->entries[i];
@@ -526,7 +537,7 @@ static bool arp_has_timed_work(void) {
     return false;
 }
 
-static int arp_daemon_entry(int argc, char* argv[]){
+static int arp_daemon_entry(int argc, char* argv[]){ //TODO event
     (void)argc; (void)argv;
 
     irq_flags_t irq = irq_save_disable();
@@ -570,4 +581,19 @@ static void arp_daemon_kick(void) {
         g_arp_daemon_pending = 0;
         irq_restore(irq);
     }
+}
+
+void arp_link_state_changed(uint8_t ifindex, bool up) {
+    l2_interface_t* l2 = l2_interface_find_by_index(ifindex);
+    arp_table_t* t = l2 ? (arp_table_t*)l2->arp_table : NULL;
+    if (!t) return;
+    if (!up) for (int i = 0; i < ARP_TABLE_MAX; i++) {
+        arp_entry_t* e = &t->entries[i];
+        if (e->static_entry || e->state == ARP_STATE_UNUSED) continue;
+        if (e->state == ARP_STATE_INCOMPLETE) {
+            e->probes_sent = 0;
+            e->timer_ms = 0;
+        } else arp_entry_clear(e);
+    }
+    arp_daemon_kick();
 }

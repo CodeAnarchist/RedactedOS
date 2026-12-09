@@ -21,6 +21,7 @@
 #define VIRTIO_NET_F_HOST_UFO 14
 #define VIRTIO_NET_F_MRG_RXBUF 15
 #define VIRTIO_NET_F_STATUS 16
+#define VIRTIO_NET_S_LINK_UP 1
 #define VIRTIO_NET_F_CTRL_VQ 17
 #define VIRTIO_NET_F_CTRL_RX 18
 #define VIRTIO_NET_F_CTRL_RX_EXTRA 20
@@ -62,6 +63,7 @@ public:
 
     uint32_t get_speed_mbps() const override;
     uint8_t get_duplex() const override;
+    bool get_carrier_up() const override;
     bool sync_multicast(const uint8_t* macs, uint32_t count) override;
 
     netpkt_t* handle_receive_packet() override;
@@ -72,6 +74,7 @@ public:
 
 private:
     friend void virtio_net_rx_free(void* ctx, uintptr_t base);
+    void recycle_rx(uint16_t desc_index);
     virtio_device vnp_net_dev = {};
 
     volatile virtq_desc* rx_desc = nullptr;
@@ -94,6 +97,8 @@ private:
 
     bool ctrl_vq = false;
     bool ctrl_rx = false;
+    bool ctrl_configured = false;
+    bool ctrl_allmulti = false;
 
     uint16_t header_size = sizeof(virtio_net_hdr_t);
     uint16_t mtu = 1500;

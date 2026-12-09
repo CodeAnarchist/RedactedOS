@@ -52,6 +52,7 @@ void netlog_socket_event(const SocketOptions* extra, const netlog_socket_event_t
     if ((extra->flags & SOCK_OPT_DEBUG) == 0) return;
 
     SockDebugLevel lvl = extra->debug_level;
+    if (lvl == SOCK_DBG_OFF) return;
     if (lvl > SOCK_DBG_ALL) lvl = SOCK_DBG_ALL;
 
     const char* c = comp_str(e->comp);

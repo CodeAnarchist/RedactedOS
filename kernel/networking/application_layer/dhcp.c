@@ -64,7 +64,7 @@ uint32_t dhcp_build_packet(const dhcp_request *req, uint8_t msg_type, uint32_t x
 
     out->options[idx++] = 255;
 
-    return (uint32_t)(sizeof(*out) - (sizeof(out->options) - idx));
+    return (uint32_t)(offsetof(dhcp_packet, options) + idx);
 }
 
 dhcp_packet* dhcp_parse_frame_payload(uintptr_t frame_ptr) {
@@ -79,8 +79,8 @@ bool dhcp_has_valid_cookie(const dhcp_packet *p) {
 }
 
 uint16_t dhcp_parse_option_bounded(const dhcp_packet *p, uint32_t payload_len, uint8_t wanted) {
-    if (payload_len < sizeof(dhcp_packet) - sizeof(p->options)) return UINT16_MAX;
-    uint32_t header_sz = sizeof(dhcp_packet) - sizeof(p->options);
+    if (payload_len < offsetof(dhcp_packet, options)) return UINT16_MAX;
+    uint32_t header_sz = offsetof(dhcp_packet, options);
     if (payload_len < header_sz + 4) return UINT16_MAX;
     const uint8_t *opt = p->options;
     uint32_t i= 4;

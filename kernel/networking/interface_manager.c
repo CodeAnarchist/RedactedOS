@@ -17,12 +17,15 @@
 #include "networking/application_layer/dns/dns_daemon.h"
 #include "networking/transport_layer/socket_core.h"
 #include "alloc/allocate.h"
+#include "console/kio.h"
+#include "exceptions/irq.h"
 //TODO: add network settings
 
 #define L2_MCAST_STACK_MACS 16
 
 static l2_interface_t g_l2[MAX_L2_INTERFACES];
 static uint8_t g_l2_used[MAX_L2_INTERFACES];
+static uint8_t g_l2_order[MAX_L2_INTERFACES];
 static uint8_t g_l2_count = 0;
 static uint32_t g_l3_epoch_seq = 1;
 static uint32_t g_l3_generation_seq = 1;
@@ -55,7 +58,7 @@ static uint32_t next_l3_generation(void) {
 static inline int l2_slot_from_ifindex(uint8_t ifindex){
     if (!ifindex) return -1;
     int s = (int)ifindex - 1;
-    if (s<0 || s>=(int)MAX_L2_INTERFACES) return -1;
+    if (s >= (int)MAX_L2_INTERFACES) return -1;
     if (!g_l2_used[s]) return -1;
     return s;
 }
@@ -99,9 +102,12 @@ static bool l2_sync_multicast_filters(l2_interface_t* itf) {
     uint8_t physical = l2_physical_ifindex(itf);
     l2_interface_t *parent = l2_interface_find_by_index(physical);
     if (!parent || parent->link_kind == NET_LINK_LOOPBACK) return false;
+    if (!parent->is_up && itf != parent) return true;
+    parent->mcast_dirty = true;
     if (!parent->is_up) {
-        if (itf != parent) return true;
-        return network_sync_multicast(physical, NULL, 0);
+        bool ok = network_sync_multicast(physical, NULL, 0);
+        if (ok) parent->mcast_dirty = false;
+        return ok;
     }
 
     uint32_t max_macs = 0;
@@ -109,7 +115,8 @@ static bool l2_sync_multicast_filters(l2_interface_t* itf) {
         if (!g_l2_used[i]) continue;
         l2_interface_t *cur = &g_l2[i];
         if (!cur->is_up || l2_physical_ifindex(cur) != physical) continue;
-        max_macs += cur->ipv4_mcast_count + cur->ipv6_mcast_count;
+        max_macs += cur->ipv4_mcast_count;
+        for (uint8_t j = 0; j < cur->ipv6_mcast_count; j++) if ((cur->ipv6_mcast[j][1] & 0x0F) >= 2) max_macs++;
     }
 
     uint8_t stack_macs[L2_MCAST_STACK_MACS][MAC_ADDR_LEN];
@@ -129,7 +136,10 @@ static bool l2_sync_multicast_filters(l2_interface_t* itf) {
             uint8_t n = family ? cur->ipv6_mcast_count : cur->ipv4_mcast_count;
             for (uint8_t j = 0; j < n; j++) {
                 uint8_t mac[MAC_ADDR_LEN];
-                if (family) ipv6_multicast_mac(cur->ipv6_mcast[j], mac);
+                if (family) { 
+                    if ((cur->ipv6_mcast[j][1] & 0x0F) < 2) continue;
+                    ipv6_multicast_mac(cur->ipv6_mcast[j], mac);
+                }
                 else ipv4_mcast_to_mac(cur->ipv4_mcast[j], mac);
 
                 uint32_t k = 0;
@@ -144,16 +154,21 @@ static bool l2_sync_multicast_filters(l2_interface_t* itf) {
 
     bool ok = network_sync_multicast(physical, count ? macs[0] : NULL, count);
     if (macs != stack_macs) release(macs);
+    if (ok) parent->mcast_dirty = false;
     return ok;
 }
 
 uint8_t l2_interface_create(const char *name, uint8_t nic_id, uint16_t base_metric, NetDevKind dev_kind) {
+    irq_flags_t irq = irq_save_disable();
     int slot = -1;
     for (int i=0;i<(int)MAX_L2_INTERFACES;i++) if (!g_l2_used[i]) {
         slot=i;
         break;
     }
-    if (slot < 0) return 0;
+    if (slot < 0) {
+        irq_restore(irq);
+        return 0;
+    }
 
     l2_interface_t* itf = &g_l2[slot];
     memset(itf, 0, sizeof(*itf));
@@ -162,10 +177,12 @@ uint8_t l2_interface_create(const char *name, uint8_t nic_id, uint16_t base_metr
     if (!g_l2_generation_seq) g_l2_generation_seq = 1;
     itf->generation = g_l2_generation_seq;
     itf->nic_id = nic_id;
+    itf->carrier_up = true;
 
     if (name) strncpy(itf->name, name, sizeof(itf->name));
 
     itf->base_metric = base_metric;
+    itf->metric_auto = true;
     itf->dev_kind = dev_kind;
     itf->link_kind = dev_kind == NET_DEV_LOOPBACK ? NET_LINK_LOOPBACK : NET_LINK_DIRECT;
 
@@ -173,15 +190,23 @@ uint8_t l2_interface_create(const char *name, uint8_t nic_id, uint16_t base_metr
     itf->ipv4_mcast_ref[0] = 1;
     itf->ipv4_mcast_count = 1;
 
-    uint8_t all_nodes[16];
-    ipv6_make_multicast(2, IPV6_MCAST_ALL_NODES, NULL, all_nodes);
-    ipv6_cpy(itf->ipv6_mcast[0], all_nodes);
+    ipv6_make_multicast(2, IPV6_MCAST_ALL_NODES, NULL, itf->ipv6_mcast[0]);
+    ipv6_make_multicast(1, IPV6_MCAST_ALL_NODES, NULL, itf->ipv6_mcast[1]);
     itf->ipv6_mcast_ref[0] = 1;
-    itf->ipv6_mcast_count = 1;
+    itf->ipv6_mcast_ref[1] = 1;
+    itf->ipv6_mcast_count = 2;
 
+    uint8_t pos = g_l2_count;
+    while (pos && g_l2_order[pos - 1] > slot) {
+        g_l2_order[pos] = g_l2_order[pos-1];
+        pos--;
+    }
+    g_l2_order[pos] = slot;
     g_l2_used[slot] = 1;
     g_l2_count += 1;
-    return itf->ifindex;
+    uint8_t ix = itf->ifindex;
+    irq_restore(irq);
+    return ix;
 }
 
 l2_interface_t *l2_vlan_find(uint8_t parent_ifindex, uint16_t vlan_id) {
@@ -194,37 +219,67 @@ l2_interface_t *l2_vlan_find(uint8_t parent_ifindex, uint16_t vlan_id) {
 }
 
 uint8_t l2_vlan_create(uint8_t parent_ifindex, uint16_t vlan_id, const char *name) {
+    irq_flags_t irq = irq_save_disable();
     l2_interface_t *parent = l2_interface_find_by_index(parent_ifindex);
-    if (!parent || parent->dev_kind != NET_DEV_ETH || parent->link_kind != NET_LINK_DIRECT || !vlan_id || vlan_id > 4094 || !name) return 0;
+    if (!parent || parent->dev_kind != NET_DEV_ETH || parent->link_kind != NET_LINK_DIRECT || !vlan_id || vlan_id > 4094 || !name) {
+        irq_restore(irq);
+        return 0;
+    }
 
     size_t len = strlen_max(name, 16);
-    if (!len || len >= 16 || l2_vlan_find(parent_ifindex, vlan_id)) return 0;
-    for (int i = 0; i < MAX_L2_INTERFACES; i++) if (g_l2_used[i] && strcmp(g_l2[i].name, name) == 0) return 0;
+    if (!len || len >= 16 || l2_vlan_find(parent_ifindex, vlan_id)) {
+        irq_restore(irq);
+        return 0;
+    }
+    for (int i = 0; i < MAX_L2_INTERFACES; i++) if (g_l2_used[i] && strcmp(g_l2[i].name, name) == 0) {
+        irq_restore(irq);
+        return 0;
+    }
 
     uint8_t ix = l2_interface_create(name, parent->nic_id, parent->base_metric, parent->dev_kind);
     l2_interface_t *vlan = l2_interface_find_by_index(ix);
-    if (!vlan) return 0;
+    if (!vlan) {
+        irq_restore(irq);
+        return 0;
+    }
+    vlan->metric_auto = parent->metric_auto;
     vlan->link_kind = NET_LINK_VLAN;
     vlan->parent_ifindex = parent_ifindex;
     vlan->vlan_id = vlan_id;
+    irq_restore(irq);
     return ix;
 }
 
 bool l2_vlan_destroy(uint8_t ifindex) {
+    irq_flags_t irq = irq_save_disable();
     l2_interface_t *vlan = l2_interface_find_by_index(ifindex);
-    if (!vlan || vlan->link_kind != NET_LINK_VLAN) return false;
-    return l2_interface_destroy(ifindex);
+    bool ok = vlan && vlan->link_kind == NET_LINK_VLAN && l2_interface_destroy(ifindex);
+    irq_restore(irq);
+    return ok;
 }
 
 bool l2_interface_destroy(uint8_t ifindex){
+    irq_flags_t irq = irq_save_disable();
     int slot = l2_slot_from_ifindex(ifindex);
-    if (slot < 0) return false;
-    l2_interface_t* itf = &g_l2[slot];
-    if (itf->ipv4_count || itf->ipv6_count) return false;
-    if (itf->link_kind != NET_LINK_VLAN) for (int i = 0; i < MAX_L2_INTERFACES; i++) {
-        if (g_l2_used[i] && g_l2[i].parent_ifindex == ifindex) return false;
+    if (slot < 0) {
+        irq_restore(irq);
+        return false;
     }
-    if (itf->is_up && !l2_interface_set_up(ifindex, false)) return false;
+    l2_interface_t* itf = &g_l2[slot];
+    if (itf->ipv4_count || itf->ipv6_count) {
+        irq_restore(irq);
+        return false;
+    }
+    if (itf->link_kind != NET_LINK_VLAN) for (int i = 0; i < MAX_L2_INTERFACES; i++) {
+        if (g_l2_used[i] && g_l2[i].parent_ifindex == ifindex) {
+            irq_restore(irq);
+            return false;
+        }
+    }
+    if (itf->is_up && !l2_interface_set_up(ifindex, false)) {
+        irq_restore(irq);
+        return false;
+    }
 
     if (itf->arp_table) {
         arp_table_destroy((arp_table_t*)itf->arp_table);
@@ -236,13 +291,19 @@ bool l2_interface_destroy(uint8_t ifindex){
     }
 
     ipv6_rt_onlink_clear(ifindex);
-    socket_core_l2_deleted(ifindex, itf->generation);
+    socket_core_l2_deleted(ifindex);
     igmp_l2_deleted(ifindex);
     mld_l2_deleted(ifindex);
 
     memset(&g_l2[slot], 0, sizeof(l2_interface_t));
     g_l2_used[slot] = 0;
-    if (g_l2_count) g_l2_count -= 1;
+    for (uint8_t i = 0; i < g_l2_count; i++) {
+        if (g_l2_order[i] != slot) continue;
+        for(; i + 1 < g_l2_count; i++) g_l2_order[i] = g_l2_order[i+1];
+        g_l2_count--;
+        break;
+    }
+    irq_restore(irq);
     return true;
 }
 
@@ -255,13 +316,9 @@ l2_interface_t* l2_interface_find_by_index(uint8_t ifindex) {
 uint8_t l2_interface_count(void) { return g_l2_count; }
 
 l2_interface_t* l2_interface_at(uint8_t idx) {
-    uint8_t seen = 0;
-    for (int i=0;i<(int)MAX_L2_INTERFACES;i++){
-        if (!g_l2_used[i]) continue;
-        if (seen == idx) return &g_l2[i];
-        seen++;
-    }
-    return 0;
+    if (idx >= g_l2_count) return NULL;
+    uint8_t slot = g_l2_order[idx];
+    return g_l2_used[slot] ? &g_l2[slot] : NULL;
 }
 
 bool l2_prepare_arp(uint8_t ifindex) {
@@ -280,43 +337,102 @@ bool l2_prepare_ndp(uint8_t ifindex) {
     return l2->nd_table != NULL;
 }
 
+static void l2_notify_link(l2_interface_t* l2, bool up) {
+    uint8_t ifindex = l2->ifindex;
+    arp_link_state_changed(ifindex, up);
+    ndp_link_state_changed(ifindex, up);
+    if (up) {
+        if (l2_has_active_v4(l2)) for (uint8_t i = 0; i < l2->ipv4_mcast_count; i++) igmp_send_join(ifindex, l2->ipv4_mcast[i]);
+        mld_resend_memberships(ifindex);
+    }
+    if (l2->link_kind != NET_LINK_DIRECT) return;
+    for (int i = 0; i < MAX_L2_INTERFACES; i++) {
+        l2_interface_t* child = &g_l2[i];
+        if (!g_l2_used[i] || child->link_kind != NET_LINK_VLAN || child->parent_ifindex != ifindex || !child->is_up || !child->carrier_up) continue;
+        l2_notify_link(child, up);
+    }
+}
+
 bool l2_interface_set_up(uint8_t ifindex, bool up) {
+    irq_flags_t irq = irq_save_disable();
     l2_interface_t* itf = l2_interface_find_by_index(ifindex);
-    if (!itf) return false;
-    if (itf->is_up == up) return true;
+    if (!itf) {
+        irq_restore(irq);
+        return false;
+    }
+    if (itf->is_up == up) {
+        irq_restore(irq);
+        return true;
+    }
+    bool was_operational = l2_interface_is_operational(itf);
     itf->is_up = up;
     if (itf->link_kind != NET_LINK_LOOPBACK) {
         if (!l2_sync_multicast_filters(itf)) {
             itf->is_up = !up;
+            irq_restore(irq);
             return false;
         }
-        ndp_link_state_changed(ifindex, up);
-        if (itf->link_kind == NET_LINK_DIRECT) for (int i = 0; i < MAX_L2_INTERFACES; i++) {
-            l2_interface_t* child = &g_l2[i];
-            if (!g_l2_used[i] || child->link_kind != NET_LINK_VLAN || child->parent_ifindex != ifindex || !child->is_up) continue;
-            ndp_link_state_changed(child->ifindex, up);
-        }
+        bool operational = l2_interface_is_operational(itf);
+        if (was_operational != operational) l2_notify_link(itf, operational);
     }
-    if (up) {
+    if (up && l2_interface_is_operational(itf)) {
         dhcp_daemon_kick();
         dhcpv6_daemon_kick();
     }
     dns_daemon_kick();
+    irq_restore(irq);
+    return true;
+}
+
+bool l2_interface_update_link(uint8_t ifindex, bool up) {
+    irq_flags_t irq = irq_save_disable();
+    l2_interface_t* itf = l2_interface_find_by_index(ifindex);
+    if (!itf || itf->link_kind != NET_LINK_DIRECT) {
+        irq_restore(irq);
+        return false;
+    }
+    if (itf->mcast_dirty) l2_sync_multicast_filters(itf);
+    if (itf->carrier_up == up) {
+        irq_restore(irq);
+        return true;
+    }
+    itf->carrier_up = up;
+    if (itf->is_up) {
+        l2_notify_link(itf, up);
+        if (up) {
+            dhcp_daemon_kick();
+            dhcpv6_daemon_kick();
+        }
+        dns_daemon_kick();
+    }
+    irq_restore(irq);
     return true;
 }
 
 bool l2_interface_is_operational(const l2_interface_t* l2) {
-    if (!l2 || !l2->is_up) return false;
+    if (!l2 || !l2->is_up || !l2->carrier_up) return false;
     uint8_t parent_ifindex = l2->parent_ifindex;
     if (!parent_ifindex) return true;
     l2_interface_t* parent = l2_interface_find_by_index(parent_ifindex);
-    return parent && parent->is_up;
+    return parent && parent->is_up && parent->carrier_up;
 }
 
-bool l2_interface_set_metric(uint8_t ifindex, uint16_t metric) {
+bool l2_interface_set_metric(uint8_t ifindex, uint16_t metric, bool automatic) {
+    irq_flags_t irq = irq_save_disable();
     l2_interface_t* itf = l2_interface_find_by_index(ifindex);
-    if (!itf) return false;
-    if (itf->base_metric == metric) return true;
+    if (!itf) {
+        irq_restore(irq);
+        return false;
+    }
+    if (automatic && !itf->metric_auto) {
+        irq_restore(irq);
+        return true;
+    }
+    itf->metric_auto = automatic;
+    if (itf->base_metric == metric) {
+        irq_restore(irq);
+        return true;
+    }
     itf->base_metric = metric;
     for (int i = 0; i < MAX_IPV4_PER_INTERFACE; i++) {
         l3_ipv4_interface_t* v4 = itf->l3_v4[i];
@@ -328,14 +444,54 @@ bool l2_interface_set_metric(uint8_t ifindex, uint16_t metric) {
         if (!v6 || !v6->routing_table) continue;
         ipv6_rt_sync_basics((ipv6_rt_table_t*)v6->routing_table, v6->ip, v6->prefix_len, v6->gateway, itf->base_metric);
     }
+    irq_restore(irq);
     return true;
 }
 
 
+bool l2_ipv4_mcast_has(const l2_interface_t* l2, uint32_t group) {
+    irq_flags_t irq = irq_save_disable();
+    if (!l2) {
+        irq_restore(irq);
+        return false;
+    }
+    for (uint8_t i = 0; i < l2->ipv4_mcast_count; i++) {
+        if (l2->ipv4_mcast[i] == group) {
+            irq_restore(irq);
+            return true;
+        }
+    }
+    irq_restore(irq);
+    return false;
+}
+
+bool l2_ipv6_mcast_has(const l2_interface_t* l2, const uint8_t group[16]) {
+    irq_flags_t irq = irq_save_disable();
+    if (!l2 || !group) {
+        irq_restore(irq);
+        return false;
+    }
+    for (uint8_t i = 0; i < l2->ipv6_mcast_count; i++) {
+        if (ipv6_cmp(l2->ipv6_mcast[i], group) == 0) {
+            irq_restore(irq);
+            return true;
+        }
+    }
+    irq_restore(irq);
+    return false;
+}
+
 bool l2_ipv4_mcast_join(uint8_t ifindex, uint32_t group) {
+    irq_flags_t irq = irq_save_disable();
     l2_interface_t* itf = l2_interface_find_by_index(ifindex);
-    if (!itf) return false;
-    if (!ipv4_is_multicast(group)) return false;
+    if (!itf) {
+        irq_restore(irq);
+        return false;
+    }
+    if (!ipv4_is_multicast(group)) {
+        irq_restore(irq);
+        return false;
+    }
     int idx = -1;
     for (int i = 0; i < (int)itf->ipv4_mcast_count; i++) {
         if (itf->ipv4_mcast[i] != group) continue;
@@ -343,61 +499,83 @@ bool l2_ipv4_mcast_join(uint8_t ifindex, uint32_t group) {
         break;
     }
     if (idx >= 0) {
-        if (itf->ipv4_mcast_ref[idx] < 0xFFFFu) itf->ipv4_mcast_ref[idx] += 1;
+        if (itf->ipv4_mcast_ref[idx] == UINT16_MAX) {
+            irq_restore(irq);
+            return false;
+        }
+        itf->ipv4_mcast_ref[idx] += 1;
+        irq_restore(irq);
         return true;
     }
-    if (itf->ipv4_mcast_count >= MAX_IPV4_MCAST_PER_INTERFACE) return false;
+    if (itf->ipv4_mcast_count >= MAX_IPV4_MCAST_PER_INTERFACE) {
+        irq_restore(irq);
+        return false;
+    }
     itf->ipv4_mcast[itf->ipv4_mcast_count] = group;
     itf->ipv4_mcast_ref[itf->ipv4_mcast_count] = 1;
     itf->ipv4_mcast_count += 1;
     if (itf->link_kind != NET_LINK_LOOPBACK && itf->is_up && !l2_sync_multicast_filters(itf)) {
         itf->ipv4_mcast_count--;
         itf->ipv4_mcast_ref[itf->ipv4_mcast_count] = 0;
+        irq_restore(irq);
         return false;
     }
     if (itf->link_kind != NET_LINK_LOOPBACK && l2_has_active_v4(itf)) (void)igmp_send_join(ifindex, group);
+    irq_restore(irq);
     return true;
 }
 
-bool l2_ipv4_mcast_leave(uint8_t ifindex, uint32_t group) {
+void l2_ipv4_mcast_leave(uint8_t ifindex, uint32_t group) {
+    irq_flags_t irq = irq_save_disable();
     l2_interface_t* itf = l2_interface_find_by_index(ifindex);
-    if (!itf) return false;
+    if (!itf) {
+        irq_restore(irq);
+        return;
+    }
     int idx = -1;
     for (int i = 0; i < (int)itf->ipv4_mcast_count; i++) {
         if (itf->ipv4_mcast[i] != group) continue;
         idx = i;
         break;
     }
-    if (idx < 0) return true;
-    if (group == IPV4_MCAST_ALL_HOSTS && itf->ipv4_mcast_ref[idx] <= 1) return true;
+    if (idx < 0) {
+        irq_restore(irq);
+        return;
+    }
+    if (group == IPV4_MCAST_ALL_HOSTS && itf->ipv4_mcast_ref[idx] <= 1) {
+        irq_restore(irq);
+        return;
+    }
     if (itf->ipv4_mcast_ref[idx] > 1) {
         itf->ipv4_mcast_ref[idx] -= 1;
-        return true;
+        irq_restore(irq);
+        return;
     }
     for (int i = idx + 1; i < (int)itf->ipv4_mcast_count; i++) {
         itf->ipv4_mcast[i-1] = itf->ipv4_mcast[i];
         itf->ipv4_mcast_ref[i-1] = itf->ipv4_mcast_ref[i];
     }
-    if (itf->ipv4_mcast_count) itf->ipv4_mcast_count -= 1;
-    if (itf->ipv4_mcast_count < MAX_IPV4_MCAST_PER_INTERFACE) itf->ipv4_mcast_ref[itf->ipv4_mcast_count] = 0;
-    if (itf->link_kind != NET_LINK_LOOPBACK && itf->is_up && !l2_sync_multicast_filters(itf)) {
-        for (int i = (int)itf->ipv4_mcast_count; i > idx; i--) {
-            itf->ipv4_mcast[i] = itf->ipv4_mcast[i-1];
-            itf->ipv4_mcast_ref[i] = itf->ipv4_mcast_ref[i-1];
-        }
-        itf->ipv4_mcast[idx] = group;
-        itf->ipv4_mcast_ref[idx] = 1;
-        itf->ipv4_mcast_count++;
-        return false;
+    itf->ipv4_mcast_count -= 1;
+    itf->ipv4_mcast_ref[itf->ipv4_mcast_count] = 0;
+    if (itf->link_kind != NET_LINK_LOOPBACK && itf->is_up) {
+        l2_interface_t* parent = l2_interface_find_by_index(l2_physical_ifindex(itf));
+        if (parent) parent->mcast_dirty = true;
     }
     if (itf->link_kind != NET_LINK_LOOPBACK && l2_has_active_v4(itf)) (void)igmp_send_leave(ifindex, group);
-    return true;
+    irq_restore(irq);
 }
 
 bool l2_ipv6_mcast_join(uint8_t ifindex, const uint8_t group[16]) {
+    irq_flags_t irq = irq_save_disable();
     l2_interface_t* itf = l2_interface_find_by_index(ifindex);
-    if (!itf || !group) return false;
-    if (!ipv6_is_multicast(group)) return false;
+    if (!itf || !group) {
+        irq_restore(irq);
+        return false;
+    }
+    if (!ipv6_is_multicast(group)) {
+        irq_restore(irq);
+        return false;
+    }
     int idx = -1;
     for (int i = 0; i < (int)itf->ipv6_mcast_count; i++) {
         if (ipv6_cmp(itf->ipv6_mcast[i], group) != 0) continue;
@@ -405,57 +583,70 @@ bool l2_ipv6_mcast_join(uint8_t ifindex, const uint8_t group[16]) {
         break;
     }
     if (idx >= 0) {
-        if (itf->ipv6_mcast_ref[idx] < 0xFFFFu) itf->ipv6_mcast_ref[idx] += 1;
+        if (itf->ipv6_mcast_ref[idx] == UINT16_MAX) {
+            irq_restore(irq);
+            return false;
+        }
+        itf->ipv6_mcast_ref[idx]++;
+        irq_restore(irq);
         return true;
     }
-    if (itf->ipv6_mcast_count >= MAX_IPV6_MCAST_PER_INTERFACE) return false;
+    if (itf->ipv6_mcast_count >= MAX_IPV6_MCAST_PER_INTERFACE) { 
+        irq_restore(irq);
+        return false;
+    }
     ipv6_cpy(itf->ipv6_mcast[itf->ipv6_mcast_count], group);
     itf->ipv6_mcast_ref[itf->ipv6_mcast_count] = 1;
     itf->ipv6_mcast_count += 1;
-    if (itf->link_kind != NET_LINK_LOOPBACK && itf->is_up && !l2_sync_multicast_filters(itf)) {
+    if ((group[1] & 0x0F) >= 2 && itf->link_kind != NET_LINK_LOOPBACK && itf->is_up && !l2_sync_multicast_filters(itf)) {
         itf->ipv6_mcast_count--;
         itf->ipv6_mcast_ref[itf->ipv6_mcast_count] = 0;
+        irq_restore(irq);
         return false;
     }
-    if (itf->link_kind != NET_LINK_LOOPBACK && l2_has_active_v6(itf)) (void)mld_send_join(ifindex, group);
+    if ((group[1] & 0x0F) >= 2 && itf->link_kind != NET_LINK_LOOPBACK && l2_has_active_v6(itf)) (void)mld_send_join(ifindex, group);
+    irq_restore(irq);
     return true;
 }
-bool l2_ipv6_mcast_leave(uint8_t ifindex, const uint8_t group[16]) {
+void l2_ipv6_mcast_leave(uint8_t ifindex, const uint8_t group[16]) {
+    irq_flags_t irq = irq_save_disable();
     l2_interface_t* itf = l2_interface_find_by_index(ifindex);
-    if (!itf || !group) return false;
+    if (!itf || !group) {
+        irq_restore(irq);
+        return;
+    }
     int idx = -1;
     for (int i = 0; i < (int)itf->ipv6_mcast_count; i++) {
         if (ipv6_cmp(itf->ipv6_mcast[i], group) != 0) continue;
         idx = i;
         break;
     }
-    if (idx < 0) return true;
+    if (idx < 0) {
+        irq_restore(irq);
+        return;
+    }
 
-    uint8_t all_nodes[16];
-    ipv6_make_multicast(2, IPV6_MCAST_ALL_NODES, NULL, all_nodes);
-    if (ipv6_cmp(group, all_nodes) == 0 && itf->ipv6_mcast_ref[idx] <= 1) return true;
+    if (idx < 2 && itf->ipv6_mcast_ref[idx] <= 1) {
+        irq_restore(irq);
+        return;
+    }
     if (itf->ipv6_mcast_ref[idx] > 1) {
         itf->ipv6_mcast_ref[idx] -= 1;
-        return true;
+        irq_restore(irq);
+        return;
     }
     for (int i = idx + 1; i < (int)itf->ipv6_mcast_count; i++) {
         ipv6_cpy(itf->ipv6_mcast[i-1], itf->ipv6_mcast[i]);
         itf->ipv6_mcast_ref[i-1] = itf->ipv6_mcast_ref[i];
     }
-    if (itf->ipv6_mcast_count) itf->ipv6_mcast_count -= 1;
-    if (itf->ipv6_mcast_count < MAX_IPV6_MCAST_PER_INTERFACE) itf->ipv6_mcast_ref[itf->ipv6_mcast_count] = 0;
-    if (itf->link_kind != NET_LINK_LOOPBACK && itf->is_up && !l2_sync_multicast_filters(itf)) {
-        for (int i = (int)itf->ipv6_mcast_count; i > idx; i--) {
-            ipv6_cpy(itf->ipv6_mcast[i], itf->ipv6_mcast[i-1]);
-            itf->ipv6_mcast_ref[i] = itf->ipv6_mcast_ref[i-1];
-        }
-        ipv6_cpy(itf->ipv6_mcast[idx], group);
-        itf->ipv6_mcast_ref[idx] = 1;
-        itf->ipv6_mcast_count++;
-        return false;
+    itf->ipv6_mcast_count--;
+    itf->ipv6_mcast_ref[itf->ipv6_mcast_count] = 0;
+    if ((group[1] & 0x0F) >= 2 && itf->link_kind != NET_LINK_LOOPBACK && itf->is_up) {
+        l2_interface_t* parent = l2_interface_find_by_index(l2_physical_ifindex(itf));
+        if (parent) parent->mcast_dirty = true;
     }
-    if (itf->link_kind != NET_LINK_LOOPBACK && l2_has_active_v6(itf)) (void)mld_send_leave(ifindex, group);
-    return true;
+    if ((group[1] & 0x0F) >= 2 && itf->link_kind != NET_LINK_LOOPBACK && l2_has_active_v6(itf)) (void)mld_send_leave(ifindex, group);
+    irq_restore(irq);
 }
 
 static bool v6_ip_exists_anywhere(const uint8_t ip[16]){
@@ -476,7 +667,7 @@ static bool v6_overlap_intra_l2(uint8_t ifindex, const uint8_t ip[16], uint8_t p
         if (x->cfg == IPV6_CFG_DISABLE) continue;
         if (ipv6_is_unspecified(x->ip)) continue;
         uint8_t minp = (x->prefix_len < prefix_len) ? x->prefix_len : prefix_len;
-        if (ipv6_common_prefix_len(ip, x->ip) >= minp) return true;
+        if (ipv6_prefix_matches(ip, x->ip, minp)) return true;
     }
     return false;
 }
@@ -554,11 +745,12 @@ l3_id_t l3_ipv4_add_to_interface(uint8_t ifindex, uint32_t ip, uint32_t mask, ui
 
     dhcp_daemon_kick();
     dns_daemon_kick();
+    l2->mcast_refresh = true;
     return n->l3_id;
 }
 
 bool l3_ipv4_update(l3_id_t l3_id, uint32_t ip, uint32_t mask, uint32_t gw, ipv4_cfg_t mode, net_runtime_opts_t *runtime_opts) {
-    l3_ipv4_interface_t *n = l3_ipv4_find_by_id(l3_id);
+    l3_ipv4_interface_t *n = l3_v4(l3_id);
     if (!n) return false;
     l2_interface_t *l2 = n->l2;
     if (!l2) return false;
@@ -647,21 +839,18 @@ bool l3_ipv4_update(l3_id_t l3_id, uint32_t ip, uint32_t mask, uint32_t gw, ipv4
     if (!identity_changed && new_effective_mtu && old_effective_mtu && new_effective_mtu < old_effective_mtu) tcp_l3_mtu_reduce(n->l3_id, n->generation, new_effective_mtu);
     dhcp_daemon_kick();
     if (identity_changed) dns_daemon_kick();
+    l2->mcast_refresh = true;
     return true;
 }
 
 bool l3_ipv4_remove_from_interface(l3_id_t l3_id) {
-    l3_ipv4_interface_t *n = l3_ipv4_find_by_id(l3_id);
+    l3_ipv4_interface_t *n = l3_v4(l3_id);
     if (!n) return false;
     l2_interface_t *l2 = n->l2;
     if (!l2) return false;
-    if (l2->ipv4_count <= 1 && l2->link_kind != NET_LINK_VLAN) return false;
+    if (l2->link_kind == NET_LINK_LOOPBACK && l2->ipv4_count <= 1) return false;
 
-    int g = -1;
-    for (int i=0;i<MAX_IPV4_L3_INTERFACES;i++){
-        if (g_v4[i].used && &g_v4[i].node == n){ g = i; break; }
-    }
-    if (g < 0) return false;
+    int g = l3_id - 1;
 
     tcp_l3_retire(n->l3_id, n->generation);
     socket_core_l3_deleted(n->l3_id);
@@ -682,13 +871,22 @@ bool l3_ipv4_remove_from_interface(l3_id_t l3_id) {
     memset(&g_v4[g], 0, sizeof(g_v4[g]));
     dhcp_daemon_kick();
     dns_daemon_kick();
+    l2->mcast_refresh = true;
     return true;
 }
 
-l3_ipv4_interface_t* l3_ipv4_find_by_id(l3_id_t l3_id) {
-    if (!l3_id || l3_id > MAX_IPV4_L3_INTERFACES) return NULL;
-    v4_slot_t *slot = &g_v4[l3_id - 1];
-    return slot->used ? &slot->node : NULL;
+void* l3_find_by_id(l3_id_t id, ip_version_t ver) {
+    if (ver == IP_VER4) {
+        if (!id || id > MAX_IPV4_L3_INTERFACES) return NULL;
+        v4_slot_t *slot = &g_v4[id - 1];
+        return slot->used ? &slot->node : NULL;
+    }
+    if (ver == IP_VER6) {
+        if (id <= MAX_IPV4_L3_INTERFACES || id > MAX_L3_INTERFACES) return NULL;
+        v6_slot_t* slot = &g_v6[id - MAX_IPV4_L3_INTERFACES - 1];
+        return slot->used ? &slot->node : NULL;
+    }
+    return NULL;
 }
 l3_ipv4_interface_t* l3_ipv4_find_by_ip(uint32_t ip){
     for (int i=0;i<MAX_IPV4_L3_INTERFACES;i++){ if (g_v4[i].used && g_v4[i].node.ip == ip) return &g_v4[i].node; }
@@ -862,12 +1060,13 @@ l3_id_t l3_ipv6_add_to_interface(uint8_t ifindex, const uint8_t ip[16], uint8_t 
     if (n->dad_requested) ndp_daemon_kick();
     if (n->cfg & IPV6_CFG_DHCPV6) dhcpv6_daemon_kick();
     dns_daemon_kick();
+    l2->mcast_refresh = true;
 
     return n->l3_id;
 }
 
 bool l3_ipv6_update(l3_id_t l3_id, const uint8_t ip[16], uint8_t prefix_len, const uint8_t gw[16], ipv6_cfg_t cfg, uint8_t kind) {
-    l3_ipv6_interface_t *n = l3_ipv6_find_by_id(l3_id);
+    l3_ipv6_interface_t *n = l3_v6(l3_id);
     if (!n) return false;
     l2_interface_t *l2 = n->l2;
     if (!l2) return false;
@@ -942,10 +1141,13 @@ bool l3_ipv6_update(l3_id_t l3_id, const uint8_t ip[16], uint8_t prefix_len, con
     if (old_has_sn) ipv6_make_multicast(2, IPV6_MCAST_SOLICITED_NODE, old_ip, old_sn);
     if (new_has_sn) ipv6_make_multicast(2, IPV6_MCAST_SOLICITED_NODE, ip, new_sn);
     bool same_sn = old_has_sn && new_has_sn && ipv6_cmp(old_sn, new_sn) == 0;
-    if (new_has_sn && !same_sn && !l2_ipv6_mcast_join(l2->ifindex, new_sn)) {
-        if (new_rt) ipv6_rt_destroy(new_rt);
-        return false;
+    if (new_has_sn && !same_sn) {
+        if (!l2_ipv6_mcast_join(l2->ifindex, new_sn)) {
+            if (new_rt) ipv6_rt_destroy(new_rt);
+            return false;
+        }
     }
+    if (old_has_sn && !same_sn) l2_ipv6_mcast_leave(l2->ifindex, old_sn);
 
     if (ipv6_cmp(old_gateway, gw) != 0) l3_changed = true;
     if (identity_changed) tcp_l3_retire(n->l3_id, n->generation);
@@ -955,8 +1157,6 @@ bool l3_ipv6_update(l3_id_t l3_id, const uint8_t ip[16], uint8_t prefix_len, con
     ipv6_cpy(n->ip, ip);
     n->prefix_len = prefix_len;
     ipv6_cpy(n->gateway, gw);
-
-    if (old_has_sn && !same_sn) (void)l2_ipv6_mcast_leave(l2->ifindex, old_sn);
     
     if (ipv6_cmp(old_ip, n->ip) != 0 || (old_cfg == IPV6_CFG_DISABLE) != (n->cfg == IPV6_CFG_DISABLE)) {
         n->dad_state = IPV6_DAD_NONE;
@@ -1005,38 +1205,33 @@ bool l3_ipv6_update(l3_id_t l3_id, const uint8_t ip[16], uint8_t prefix_len, con
     if (n->dad_requested) ndp_daemon_kick();
     if (n->cfg & IPV6_CFG_DHCPV6) dhcpv6_daemon_kick();
     if (identity_changed) dns_daemon_kick();
+    l2->mcast_refresh = true;
     return true;
 }
 
 bool l3_ipv6_remove_from_interface(l3_id_t l3_id) {
-    l3_ipv6_interface_t *n = l3_ipv6_find_by_id(l3_id);
+    l3_ipv6_interface_t *n = l3_v6(l3_id);
     if (!n) return false;
     l2_interface_t *l2 = n->l2;
     if (!l2) return false;
     if ((n->kind & IPV6_ADDRK_LINK_LOCAL)){
-        for (int i=0;i<MAX_IPV6_L3_INTERFACES;i++){
-            if (!g_v6[i].used) continue;
-            l3_ipv6_interface_t *x=&g_v6[i].node;
-            if (!x->l2 || x->l2->ifindex != l2->ifindex) continue;
-            if ((x->kind & IPV6_ADDRK_GLOBAL) && x->cfg != IPV6_CFG_DISABLE) return false;
+        for (int i = 0; i < MAX_IPV6_PER_INTERFACE; i++) {
+            l3_ipv6_interface_t *x  = l2->l3_v6[i];
+            if (x && (x->kind & IPV6_ADDRK_GLOBAL) && x->cfg != IPV6_CFG_DISABLE) return false;
         }
     }
-    if (l2->ipv6_count <= 1 && l2->link_kind != NET_LINK_VLAN) return false;
+    if (l2->link_kind == NET_LINK_LOOPBACK && l2->ipv6_count <= 1) return false;
 
-    int g = -1;
-    for (int i=0;i<MAX_IPV6_L3_INTERFACES;i++){
-        if (g_v6[i].used && &g_v6[i].node == n){ g = i; break; }
-    }
-    if (g < 0) return false;
-
-    tcp_l3_retire(n->l3_id, n->generation);
-    socket_core_l3_deleted(n->l3_id);
+    int g = l3_id - MAX_IPV4_L3_INTERFACES-1;
 
     if (!n->is_localhost && n->cfg != IPV6_CFG_DISABLE && !ipv6_is_unspecified(n->ip) && !ipv6_is_placeholder_gua(n->ip)) {
         uint8_t sn[16];
         ipv6_make_multicast(2, IPV6_MCAST_SOLICITED_NODE, n->ip, sn);
-        (void)l2_ipv6_mcast_leave(l2->ifindex, sn);
+        l2_ipv6_mcast_leave(l2->ifindex, sn);
     }
+
+    tcp_l3_retire(n->l3_id, n->generation);
+    socket_core_l3_deleted(n->l3_id);
 
     for (int slot = 0; slot < MAX_IPV6_PER_INTERFACE; slot++) {
         if (l2->l3_v6[slot] != n) continue;
@@ -1052,15 +1247,12 @@ bool l3_ipv6_remove_from_interface(l3_id_t l3_id) {
 
     g_v6[g].used = false;
     memset(&g_v6[g], 0, sizeof(g_v6[g]));
+    dhcpv6_daemon_kick(); //TODO event
     dns_daemon_kick();
+    l2->mcast_refresh = true;
     return true;
 }
 
-l3_ipv6_interface_t* l3_ipv6_find_by_id(l3_id_t l3_id) {
-    if (l3_id <= MAX_IPV4_L3_INTERFACES || l3_id > MAX_L3_INTERFACES) return NULL;
-    v6_slot_t *slot = &g_v6[l3_id - MAX_IPV4_L3_INTERFACES - 1];
-    return slot->used ? &slot->node : NULL;
-}
 l3_ipv6_interface_t* l3_ipv6_find_by_ip(const uint8_t ip[16]){
     for (int i=0;i<MAX_IPV6_L3_INTERFACES;i++){
         if (g_v6[i].used && ipv6_cmp(g_v6[i].node.ip, ip)==0) return &g_v6[i].node;
@@ -1080,11 +1272,11 @@ uint16_t l3_ipv6_effective_mtu(const l3_ipv6_interface_t *l3) {
 uint32_t l3_epoch(l3_id_t l3_id) {
     if (!l3_id) return 0;
     if (l3_id <= MAX_IPV4_L3_INTERFACES) {
-        l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(l3_id);
+        l3_ipv4_interface_t* v4 = l3_v4(l3_id);
         if (v4) return v4->epoch;
         return 0;
     }
-    l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(l3_id);
+    l3_ipv6_interface_t* v6 = l3_v6(l3_id);
     if (v6) return v6->epoch;
     return 0;
 }
@@ -1092,13 +1284,44 @@ uint32_t l3_epoch(l3_id_t l3_id) {
 uint32_t l3_generation(l3_id_t l3_id) {
     if (!l3_id) return 0;
     if (l3_id <= MAX_IPV4_L3_INTERFACES) {
-        l3_ipv4_interface_t* v4 = l3_ipv4_find_by_id(l3_id);
+        l3_ipv4_interface_t* v4 = l3_v4(l3_id);
         if (v4) return v4->generation;
         return 0;
     }
-    l3_ipv6_interface_t* v6 = l3_ipv6_find_by_id(l3_id);
+    l3_ipv6_interface_t* v6 = l3_v6(l3_id);
     if (v6) return v6->generation;
     return 0;
+}
+
+ip_version_t l3_ip_version(l3_id_t l3_id) {
+    if (l3_id <= MAX_IPV4_L3_INTERFACES) return l3_v4(l3_id) ? IP_VER4 : 0;
+    return l3_v6(l3_id) ? IP_VER6 : 0;
+}
+
+l2_interface_t* l3_interface_l2(l3_id_t l3_id, ip_version_t* ver, const void** ip) {
+    if (ver) *ver = 0;
+    if (ip) *ip = NULL;
+    if (l3_id <= MAX_IPV4_L3_INTERFACES) {
+        l3_ipv4_interface_t* v4 = l3_v4(l3_id);
+        if (!v4) return NULL;
+        if (ver) *ver = IP_VER4;
+        if (ip) *ip = &v4->ip;
+        return v4->l2;
+    }
+    l3_ipv6_interface_t* v6 = l3_v6(l3_id);
+    if (!v6) return NULL;
+    if (ver) *ver = IP_VER6;
+    if (ip) *ip = v6->ip;
+    return v6->l2;
+}
+
+l3_ipv6_interface_t* l2_ipv6_ready_linklocal(const l2_interface_t* l2) {
+    if (!l2) return NULL;
+    for (uint8_t i = 0; i < MAX_IPV6_PER_INTERFACE; i++) {
+        l3_ipv6_interface_t* v6 = l2->l3_v6[i];
+        if (ipv6_l3_is_ready(v6) && ipv6_is_linklocal(v6->ip)) return v6;
+    }
+    return NULL;
 }
 
 bool l2_ipv6_set_link_mtu(uint8_t ifindex, uint16_t mtu) {
@@ -1124,41 +1347,16 @@ bool l2_ipv6_set_link_mtu(uint8_t ifindex, uint16_t mtu) {
     return true;
 }
 
-void l3_init_localhost_ipv4(void){
-    l2_interface_t *lo = NULL;
-    for (int i=0;i<(int)MAX_L2_INTERFACES;i++){
-        if (!g_l2_used[i]) continue;
-        if (g_l2[i].link_kind == NET_LINK_LOOPBACK) {
-            lo = &g_l2[i];
-            break;
-        }
-    }
-    if (!lo) return;
-    for (int i=0;i<MAX_IPV4_L3_INTERFACES;i++){
-        if (!g_v4[i].used) continue;
-        if (!g_v4[i].node.l2 || g_v4[i].node.l2 != lo) continue;
-        if (ipv4_is_loopback(g_v4[i].node.ip)) return;
-    }
-    (void)l3_ipv4_add_to_interface(lo->ifindex, 0x7F000001u, 0xFF000000u, 0, IPV4_CFG_STATIC, NULL);
-}
-
-void l3_init_localhost_ipv6(void){
-    l2_interface_t *lo = NULL;
-    for (int i=0;i<(int)MAX_L2_INTERFACES;i++){
-        if (!g_l2_used[i]) continue;
-        if (g_l2[i].link_kind == NET_LINK_LOOPBACK) {
-            lo = &g_l2[i];
-            break;
-        }
-    }
-    if (!lo) return;
-    uint8_t loop6[16]={0}; loop6[15]=1;
-    for (int i=0;i<MAX_IPV6_L3_INTERFACES;i++){
-        if (!g_v6[i].used) continue;
-        if (!g_v6[i].node.l2 || g_v6[i].node.l2 != lo) continue;
-        if (ipv6_is_loopback(g_v6[i].node.ip)) return;
-    }
-    (void)l3_ipv6_add_to_interface(lo->ifindex, loop6, 128, (const uint8_t[16]){0}, IPV6_CFG_STATIC, IPV6_ADDRK_GLOBAL);
+void l3_init_localhost (uint8_t ifindex) {
+    l2_interface_t *lo = l2_interface_find_by_index(ifindex);
+    if (!lo || lo->link_kind != NET_LINK_LOOPBACK) return;
+    int v4 = 0;
+    for (; v4 < MAX_IPV4_PER_INTERFACE; v4++) if (lo->l3_v4[v4] && ipv4_is_loopback(lo->l3_v4[v4]->ip)) break;
+    if (v4 == MAX_IPV4_PER_INTERFACE) (void)l3_ipv4_add_to_interface(ifindex, 0x7F000001u, 0xFF000000u, 0, IPV4_CFG_STATIC, NULL);
+    
+    int v6 = 0;
+    for (; v6 < MAX_IPV6_PER_INTERFACE; v6++) if (lo->l3_v6[v6] && ipv6_is_loopback(lo->l3_v6[v6]->ip)) break;
+    if (v6 == MAX_IPV6_PER_INTERFACE) (void)l3_ipv6_add_to_interface(ifindex, (const uint8_t[16]){[15] = 1}, 128, (const uint8_t[16]){0}, IPV6_CFG_STATIC, IPV6_ADDRK_GLOBAL);
 }
 
 //TODO: add autoconfig settings/policy
@@ -1211,34 +1409,4 @@ void ifmgr_autoconfig_all_l2(void){
         if (!g_l2_used[i]) continue;
         ifmgr_autoconfig_l2(g_l2[i].ifindex);
     }
-}
-
-ip_resolution_result_t resolve_ipv4_to_interface(uint32_t dst_ip) {
-    ip_resolution_result_t r = {0};
-    l3_id_t chosen = 0;
-    if (!ipv4_rt_pick_best_l3(dst_ip, 0, &chosen)) return r;
-
-    l3_ipv4_interface_t *v4 = l3_ipv4_find_by_id(chosen);
-    if (!ipv4_l3_is_ready(v4)) return r;
-
-    r.found = true;
-    r.ipv4 = v4;
-    r.l2 = v4->l2;
-    return r;
-}
-
-ip_resolution_result_t resolve_ipv6_to_interface(const uint8_t dst_ip[16]) {
-    ip_resolution_result_t r = {0};
-    if (!dst_ip) return r;
-
-    l3_id_t chosen = 0;
-    if (!ipv6_rt_pick_best_l3(dst_ip, 0, &chosen)) return r;
-
-    l3_ipv6_interface_t *v6 = l3_ipv6_find_by_id(chosen);
-    if (!ipv6_l3_is_ready(v6)) return r;
-
-    r.found = true;
-    r.ipv6 = v6;
-    r.l2 = v6->l2;
-    return r;
 }
