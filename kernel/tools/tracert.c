@@ -117,6 +117,14 @@ static int tracert_host(const tr_opts_t *o) {
     uint16_t id = (uint16_t)(get_current_proc_pid() & 0xFFFF);
     uint16_t seq0 = (uint16_t)(get_time() & 0xFFFF);
     uint32_t dead_streak = 0;
+    bool reached = false;
+    bool multicast = false;
+    if (dst.ver == IP_VER6) multicast = ipv6_is_multicast(dst.ip);
+    else {
+        uint32_t ip;
+        memcpy(&ip, dst.ip, sizeof(ip));
+        multicast = ipv4_is_multicast(ip);
+    }
     const SockBindSpec* bind = o->bind_set ? &o->bind : NULL;
 
     for (uint32_t ttl = 1; ttl <= o->max_ttl; ttl++) {
@@ -124,19 +132,18 @@ static int tracert_host(const tr_opts_t *o) {
         net_l4_endpoint hop;
         bool have_hop = false;
         bool any = false;
-        bool reached = false;
 
         for (uint32_t p = 0; p < o->count && len < sizeof(line); p++) {
             uint16_t seq = (uint16_t)(seq0 + (ttl << 6) + p);
             icmp_probe_result_t r;
             memset(&r, 0, sizeof(r));
             bool answered = icmp_probe_collect(&dst, id, seq, o->timeout_ms, bind, (uint8_t)ttl, &r, 1) && r.status != ICMP_PROBE_UNKNOWN_ERROR;
-            if (r.responder.ver == o->ver && !have_hop) {
-                hop = r.responder;
-                have_hop = true;
-            }
-
+            if (answered && r.status == ICMP_PROBE_OK && !multicast && !net_ep_equal(&r.responder, &dst)) answered = false;
             if (answered) {
+                if (r.responder.ver == o->ver && !have_hop) {
+                    hop = r.responder;
+                    have_hop = true;
+                }
                 any = true;
                 reached |= r.status == ICMP_PROBE_OK;
                 len += string_format_buf(line + len, sizeof(line) - len, "%ums  ", r.rtt_ms);
@@ -158,14 +165,15 @@ static int tracert_host(const tr_opts_t *o) {
         }
         print("%s", line);
 
-        if (reached || (have_hop && net_ep_equal(&hop, &dst))) break;
+        if (reached) break;
         if (dead_streak >= o->timeout_streak_limit) {
             print("stopping after %u consecutive timeout hops", dead_streak);
             break;
         }
     }
 
-    return 0;
+    if (!reached) print("destination not reached");
+    return reached ? 0 : 1;
 }
 
 int run_tracert(int argc, char *argv[]) {
