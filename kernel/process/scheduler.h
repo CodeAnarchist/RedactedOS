@@ -3,7 +3,7 @@
 #include "types.h"
 #include "process/process.h"
 #include "files/system_module.h"
-#include "procfs.h"
+#include "process_fs.h"
 
 typedef enum {
     INTERRUPT,
@@ -23,6 +23,7 @@ extern "C" {
 #endif
 
 void switch_proc(ProcSwitchReason reason);
+bool kernel_suspend(void (*schedule)(uint64_t), uint64_t arg);
 bool start_scheduler();
 void save_return_address_interrupt();
 void init_main_process();
@@ -64,9 +65,9 @@ bool get_current_privilege();
 uint16_t process_count();
 process_t *get_all_processes();
 
-thread_t* alloc_thread();
+thread_t* alloc_thread(process_t *proc);
 thread_t* new_thread(process_t *proc, thread_t *addr, u64 spsr, uptr entry_point);
-void schedule_thread(process_t *proc, thread_t *t);
+bool schedule_thread(process_t *proc, thread_t *t);
 
 thread_t* get_thread_from_proc(process_t *proc, u16 tid);
 

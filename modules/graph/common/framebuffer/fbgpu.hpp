@@ -37,8 +37,10 @@ protected:
     gpu_size screen_size;
     uint32_t stride;
     void* mem_page;
-    bool cursor_pressed, cursor_updated;
-    cursor_types last_cursor_type;
-    draw_ctx ctx, cursor_unpressed_ctx, cursor_pressed_ctx;
-    uint32_t cursor_x, cursor_y;
+    bool cursor_pressed = false, cursor_updated = false;
+    bool cursor_ready = false;
+    draw_ctx ctx;
+    i32 cursor_x = 0, cursor_y = 0;
+    gpu_point drawn_cursor_offset = {};
+    void draw_cursor();
 };

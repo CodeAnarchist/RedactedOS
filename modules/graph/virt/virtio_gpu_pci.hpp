@@ -96,15 +96,17 @@ private:
     bool transfer_to_host(uint32_t resource_id, gpu_rect rect);
     void get_capset(uint32_t capset);
     uint32_t new_resource_id();
-    uint32_t new_cursor(uint32_t color);
+    bool new_cursor();
 
     uint32_t resource_id_counter = 0;
 
     uint32_t fb_resource_id = 0;
     uint32_t cursor_resource_id = 0;
-    uint32_t cursor_pressed_resource_id = 0;
-    uint32_t cursor_unpressed_resource_id = 0;
-    cursor_types last_cursor_type;
+    color *cursor_backing = nullptr;
+    bool cursor_backing_attached = 0;
+    bool cursor_pressed = 0;
+    bool cursor_ready = 0;
+    cursor_types last_cursor_type = cursor_invalid;
 
     virtio_gpu_ctrl_hdr *trans_resp = nullptr;
     virtio_gpu_ctrl_hdr *flush_resp = nullptr;

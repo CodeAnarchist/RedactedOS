@@ -57,17 +57,24 @@ SECTIONS {
     .data : AT(ADDR(.data) - KERNEL_IMAGE_VA_BASE) {
         __data_start = .;
         *(.data .data.*)
+    }
+
+    .init_array : AT(ADDR(.init_array) - KERNEL_IMAGE_VA_BASE) {
         . = ALIGN(8);
         __init_array_start = .;
         KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*)))
         KEEP(*(.init_array))
         __init_array_end = .;
+    }
+
+    .fini_array : AT(ADDR(.fini_array) - KERNEL_IMAGE_VA_BASE) {
+        . = ALIGN(8);
         __fini_array_start = .;
         KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*)))
         KEEP(*(.fini_array))
         __fini_array_end = .;
-        __data_end = .;
     }
+    __data_end = .;
     . = ALIGN(0x1000);
 
     .bss : AT(ADDR(.bss) - KERNEL_IMAGE_VA_BASE) {

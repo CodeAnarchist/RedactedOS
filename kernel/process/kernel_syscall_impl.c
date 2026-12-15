@@ -1,6 +1,7 @@
 #include "types.h"
 #include "memory/page_allocator.h"
 #include "scheduler.h"
+#include "exceptions/irq.h"
 #include "console/kio.h"
 #include "input/input_dispatch.h"
 #include "tools/tools.h"
@@ -15,6 +16,9 @@
 #include "memory/mmu.h"
 #include "memory/addr.h"
 #include "process/signals/signals.h"
+#include "jobs/job_manager.h"
+#include "filesystem/modules/fs_isolation.h"
+
 extern page_index *p_index;
 
 void* page_alloc(size_t size){
@@ -45,6 +49,12 @@ void page_free(void *ptr){
 
 void printl(const char *str){
     kprint(str);
+    if (is_privileged(get_current_proc())){
+        size_t len = strlen(str);
+        file fd2 = { .id = 2 };
+        write_file(&fd2, str, len);
+        write_file(&fd2, "\r\n", 2);
+    }
 }
 
 bool read_key(keypress *kp){
@@ -58,7 +68,8 @@ bool read_event(kbd_event *event){
 void get_mouse_status(mouse_data *in){
     in->raw = get_raw_mouse_in();
     in->raw.scroll = sys_read_scroll_current();
-    in->position = convert_mouse_position(get_mouse_pos());
+    in->position = get_mouse_pos();
+    convert_mouse_position(in);
 }
 
 int32_t exec(const char* prog_name, int argc, const char* argv[], uint32_t mode){
@@ -79,7 +90,6 @@ void resize_draw_ctx(draw_ctx* d_ctx, uint32_t width, uint32_t height){
     get_window_ctx(d_ctx);
     gpu_flush();
 }
-
 
 uint32_t gpu_char_size(uint32_t scale){
     return gpu_get_char_size(scale);
@@ -146,6 +156,13 @@ size_t readf(file *descriptor, char* buf, size_t size){
     return read_file(descriptor, buf, size);
 }
 
+size_t transformf(const char *path, void* buf, size_t size){
+    module_root rootfs = {}; 
+    string s = resolve_isolated_path(path, get_current_proc()->permissions.fs_id, &rootfs, true);
+    if (!s.data || !s.length) return transform_file(kernel_fs(), path, buf, size);
+    return transform_file(&rootfs, path, buf, size);
+}
+
 size_t writef(file *descriptor, const char* buf, size_t size){
     return write_file(descriptor, buf, size);
 }
@@ -205,10 +222,44 @@ bool statf(const char *path, fs_stat *out_stat){
     return ret;
 }
 
+void syncf(file *descriptor, bool replace){
+    sync_file(descriptor, replace);
+}
+
 bool send_signal(signal_types type, u16 proc_id){
     return send_signal_proc_id(type, 0, get_current_proc(), proc_id);
 }
 
 bool handle_signal(signal_types type, signal_handler handler){
     return register_signal_handler(get_current_proc(), type, handler);
+}
+
+bool create_fs_entry(char *path, fs_entry_type type){
+    return create_entry(kernel_fs(), path, type);
+}
+
+void msleep(uint64_t time){
+    kernel_suspend(sleep_thread, time);
+}
+
+void __attribute__((noreturn)) halt(int32_t exit_code){
+    stop_current_process(exit_code);
+    kernel_process_return_trampoline(exit_code);
+}
+
+void __attribute__((noreturn)) halt_thread(int32_t exit_code){
+    disable_interrupt();
+    thread_t* current_thread = get_current_thread();
+    current_thread->state = STOPPED;
+    if (current_thread->job_id){
+        fulfill_job(current_thread->job_id, exit_code, current_thread);
+    }
+    if (current_thread == &get_current_proc()->main_thread)
+        stop_current_process(exit_code);
+    else {
+        if (!get_current_privilege()) unmap_stack(get_current_proc(), current_thread->stack_info);
+        switch_proc(YIELD);//TODO: proper cleanup
+    }
+    //enable_interrupt();
+    kernel_process_return_trampoline(exit_code);
 }

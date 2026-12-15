@@ -2,6 +2,7 @@
 # toolchain (inherited from top-level)
 
 include ../common.mk
+include ../feature_flags.mk
 
 CPPFLAGS := -I. -I../shared -I../user -DXHCI_CTX_SIZE=$(XHCI_CTX_SIZE)
 
@@ -31,6 +32,7 @@ OBJL    := $(filter-out $(BUILD_DIR)/./boot.o,$(OBJ))
 
 ELF     := ../kernel.elf
 TARGET  := ../kernel.img
+MAP     := /tmp/kernel.map
 
 all: $(TARGET)
 
@@ -39,14 +41,14 @@ prepare:
 
 $(TARGET): ../shared/klibshared.a prepare $(OBJ)
 	echo $(LIBMODULES)
-	$(VLD) $(LDFLAGS) -o $(ELF) $(OBJL) ../shared/klibshared.a $(MODULES) $(BUILD_DIR)/boot.o
+	$(VLD) $(LDFLAGS) -Map=$(MAP) -o $(ELF) $(OBJL) ../shared/klibshared.a $(MODULES) $(BUILD_DIR)/boot.o
 	$(OBJCOPY) -O binary $(ELF) $@
 	mkdir -p ../fs
 	cp $(ELF) ../fs/kernel.elf
 
 $(BUILD_DIR)/%.o: %.S
 	@mkdir -p $(dir $@)
-	$(VAS) $(CFLAGS) -c $< -o $@
+	$(VAS) $(CFLAGS) -c -MMD -MP $< -o $@
 
 $(BUILD_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -57,7 +59,7 @@ $(BUILD_DIR)/%.o: %.cpp
 	$(VCXX) $(CXXFLAGS) -c -MMD -MP $< -o $@
 
 clean:
-	$(RM) $(CLEAN_OBJS) $(CLEAN_DEPS) $(ELF) $(TARGET)
+	$(RM) $(CLEAN_OBJS) $(CLEAN_DEPS) $(ELF) $(TARGET) $(MAP)
 	$(RM) -r $(BUILD_DIR)
 
 -include $(DEP)

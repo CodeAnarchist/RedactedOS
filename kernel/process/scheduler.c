@@ -8,14 +8,13 @@
 #include "console/kconsole/kconsole.h"
 #include "data/struct/hashmap.h"
 #include "data/struct/queue.h"
-#include "data/struct/linked_list.h"
 #include "std/memory.h"
 #include "memory/mmu.h"
 #include "process/syscall.h"
 #include "memory/addr.h"
 #include "sysregs.h"
 #include "filesystem/filesystem.h"
-#include "filesystem/modules/module_loader.h"
+#include "filesystem/modules/fs_isolation.h"
 #include "string/string.h"
 #include "alloc/allocate.h"
 #include "files/dir_list.h"
@@ -25,8 +24,11 @@
 
 extern void save_pc_interrupt(uintptr_t ptr);
 extern void restore_context(uintptr_t ptr);
+extern void restore_context_ttbr1(paddr_t ttbr1) __attribute__((noreturn));
+extern void switch_proc_kstack(ProcSwitchReason reason, paddr_t ttbr1) __attribute__((noreturn));
+extern void kernel_suspend_ctx(void (*schedule)(uint64_t), uint64_t arg);
 
-void *proc_mem_page;
+void *proc_mem_page = 0;
 
 static inline void* proc_palloc(size_t s){
     return palloc(s, MEM_PRIV_KERNEL, MEM_RW, true);
@@ -37,8 +39,12 @@ static inline void* proc_alloc(size_t s){
     return allocate(proc_mem_page, s, proc_palloc);
 }
 
-thread_t* alloc_thread(){
-    return proc_alloc(sizeof(thread_t));
+thread_t* alloc_thread(process_t *proc){
+    if (is_privileged(proc)) return proc_alloc(sizeof(thread_t));
+    size_t size = (sizeof(thread_t) + 15) & ~(size_t)15;
+    thread_t *t = proc_alloc(size + sizeof(fp_context_t));
+    if (t) t->fprs = (fp_context_t*)((uptr)t + size);
+    return t;
 }
 
 static process_t *current_proc = 0;
@@ -49,7 +55,7 @@ uint16_t proc_count = 0;
 uint16_t next_proc_index = 1;
 
 CQueue ready_queue = {};
-linked_list_t sleeping_list = {};
+static thread_t* sleeping_head = 0;
 
 extern hash_map_t *proc_opened_files;
 
@@ -88,25 +94,36 @@ bool process_can_reset(process_t *proc){
 }
 
 void enqueue_ready_thread(thread_t *t){
-    if (!t || t->pid == idle_proc->id || t->state == READY) return;
+    if (!t || t->pid == idle_proc->id || (t->state != BLOCKED && t->state != RUNNING)) return;
     if (!ready_queue.elem_size) cqueue_init(&ready_queue, 0, sizeof(thread_t*),0,0);
     t->state = READY;
-    if (!cqueue_enqueue(&ready_queue, &t)) panic("ready enqueue failed", (t->pid << 16) | t->pid);
+    if (!cqueue_enqueue(&ready_queue, &t)) panic("ready enqueue failed", (t->pid << 16) | t->tid);
 }
 
-bool remove_sleeping_process(process_t *proc, uint16_t pid){
-    bool removed = false;
-    linked_list_node_t *sleep = sleeping_list.head;
-    while (sleep) {
-        linked_list_node_t *next = sleep->next;
-        thread_t *thread = (thread_t*)sleep->data;
-        if (thread && thread->pid == pid) {
-            linked_list_remove(&sleeping_list, sleep);
-            removed = true;
-        }
-        sleep = next;
+void remove_sleeping_process(uint16_t pid){
+    thread_t **sleep = &sleeping_head;
+    while (*sleep) {
+        thread_t *thread = *sleep;
+        thread_t *next = thread->sleep_next;
+        if (thread->pid == pid) {
+            *sleep = next;
+            thread->sleep_next = 0;
+            thread->wake_at_msec = 0;
+            thread->state = STOPPED;
+        } else sleep = &thread->sleep_next;
     }
-    return removed;
+}
+
+static void remove_ready_process(uint16_t pid){
+    uint64_t count = cqueue_size(&ready_queue);
+    while (count) {
+        count--;
+        thread_t *t = 0;
+        if (!cqueue_dequeue(&ready_queue, &t)) break;
+        if (!t) continue;
+        if (t->pid == pid) t->state = STOPPED;
+        else if (!cqueue_enqueue(&ready_queue, &t)) panic("ready enqueue failed", t->tid);
+    }
 }
 
 void save_return_address_interrupt(){
@@ -114,20 +131,19 @@ void save_return_address_interrupt(){
 }
 
 void update_sleep_timer() {
-    if (sleeping_list.head) {
-        thread_t *head_thread = (thread_t*)sleeping_list.head->data;
-        if (head_thread) {
-            uint64_t now = timer_now_msec();
-            uint64_t wait = head_thread->wake_at_msec > now ? head_thread->wake_at_msec - now : 1;
-            virtual_timer_reset(wait);
-            virtual_timer_enable();
-        } else virtual_timer_disable();
+    if (sleeping_head) {
+        uint64_t now = timer_now_msec();
+        uint64_t wait = sleeping_head->wake_at_msec > now ? sleeping_head->wake_at_msec - now : 1;
+        virtual_timer_reset(wait);
+        virtual_timer_enable();
     } else virtual_timer_disable();
 }
 
-extern uptr job_ksp;
-
 void switch_proc(ProcSwitchReason reason) {
+    disable_interrupt();
+    paddr_t ttbr1 = pt_va_to_pa(mmu_default_ttbr()), active;
+    asm volatile ("mrs %0, ttbr1_el1":"=r"(active));
+    if (active != ttbr1) switch_proc_kstack(reason, ttbr1);
     syscall_depth = 0;
     if (proc_count == 0)
         panic("No processes active", 0);
@@ -139,29 +155,34 @@ void switch_proc(ProcSwitchReason reason) {
     }
 
     thread_t *next_thread = 0;
-    while (!cqueue_is_empty(&ready_queue)) {
+    uint64_t c = cqueue_size(&ready_queue);
+    while (c) {
+        c--;
         thread_t *queued = 0;
         if (!cqueue_dequeue(&ready_queue, &queued)) break;
         if (!queued) continue;
         if (queued->state != READY) continue;
         process_t *proc = get_proc_by_pid(queued->pid);
+        if (!process_can_run(proc)) {
+            if (proc && proc->suspended && proc->state != STOPPED && !proc->pending_reset) {
+                if (!cqueue_enqueue(&ready_queue, &queued)) panic("ready enqueue failed", queued->tid);
+            } else queued->state = STOPPED;
+            continue;
+        }
         next_proc = (process_t*)proc;
         next_thread = queued;
-        if (!process_can_run(next_proc)) continue;
         break;
     }
 
-    if (!next_proc && current_proc && current_proc != idle_proc && current_proc->state == RUNNING && process_can_run(current_proc)){
-        next_proc = current_proc;
-        next_thread = (thread_t*)cpec;
-    } 
-    if (!next_proc || !process_can_run(next_proc)){
+    if (!next_proc) {
         next_proc = idle_proc;
         next_thread = &idle_proc->main_thread;
     }
-    if (!next_proc || !process_can_run(next_proc)) panic("no runnable process", 0);
+
+    //TODO: the next two checks could be more lenient, just ensuring that we do panic if it happens a second time
+    if (!next_proc || !process_can_run(next_proc)) panic("No runnable process", 0);
+    if (!next_thread || next_thread->pid != next_proc->id) panic("No runnable thread", next_proc->id);
     
-    if (!next_thread || next_thread->pid != next_proc->id) next_thread = &next_proc->main_thread;
     next_proc->state = RUNNING;
     next_thread->state = RUNNING;
     current_proc = next_proc;
@@ -174,9 +195,9 @@ void switch_proc(ProcSwitchReason reason) {
 
     if (current_proc->mm.ttbr0) mmu_asid_ensure(&current_proc->mm);
     mmu_swap_ttbr(current_proc->mm.ttbr0 ? &current_proc->mm : 0);
+    mmu_ttbr0_enable_user();
     if (prev && prev != current_proc && prev != idle_proc && process_can_reset(prev)) reset_process(prev);
 
-    job_ksp = (uptr)ksp;
     process_restore();
 }
 
@@ -204,13 +225,17 @@ void prepare_process_restore(process_t *proc){
         // print("Restoring process %i ttbr0",proc->id);
         if (!proc->mm.ttbr0) panic("process_restore user process without ttbr0", proc->id);
         if (proc->main_thread.pc >= HIGH_VA) panic("user pc in kernel VA", proc->main_thread.pc);
+        mmu_asid_ensure(&proc->mm);
         mmu_swap_ttbr(&proc->mm);
         mmu_ttbr0_enable_user();
-    } else mmu_ttbr0_disable_user(); 
+    }
 }
 
 void process_restore(){
     prepare_process_restore(current_proc);
+    paddr_t ttbr1 = pt_va_to_pa(mmu_default_ttbr()), active;
+    asm volatile ("mrs %0, ttbr1_el1":"=r"(active));
+    if (active != ttbr1) restore_context_ttbr1(ttbr1);
     restore_context(cpec);
 }
 
@@ -259,7 +284,7 @@ bool scheduler_in_idle(){
 
 void ready_process(process_t *proc){
     irq_flags_t irq = irq_save_disable();
-    if (!proc || !proc->id || proc->state == STOPPED || proc->pending_reset) {
+    if (!proc || !proc->id || proc->state == STOPPED || proc->pending_reset || proc->main_thread.state == STOPPED || proc->main_thread.state == SLEEPING) {
         irq_restore(irq);
         return;
     }
@@ -318,7 +343,15 @@ void reset_process(process_t *proc){
     proc->thread_count = 0;//TODO: clean up all threads
     proc->thread_ids = 0;
 
-    remove_sleeping_process(proc, pid);
+    remove_sleeping_process(pid);
+    remove_ready_process(pid);
+
+    if (!is_privileged(proc)) release(proc->main_thread.fprs);
+    proc->main_thread.fprs = 0;
+    for (int8_t i = 0; i < NUMBER_SIGNALS; i++) {
+        if (!is_privileged(proc)) release(proc->signal_handlers[i].fprs);
+        proc->signal_handlers[i] = (thread_t){};
+    }
 
     update_sleep_timer();
     irq_restore(irq);
@@ -335,100 +368,52 @@ void reset_process(process_t *proc){
         sizedptr p = proc->packet_buffer.entries[k];
         if (p.ptr)
             free_sizedptr(p);
-        proc->packet_buffer.entries[k] = (sizedptr){0};
+        proc->packet_buffer.entries[k] = (sizedptr){};
     }
     close_files_for_process(pid);
     network_cleanup_process(pid);
 
+    size_t output_size = proc->output_size;
+    if (proc->procfs.output.buffer == (void*)proc->output) output_size = proc->procfs.output.buffer_size;
+    proc->procfs.output = (buffer){};
+    proc->procfs.input = (buffer){};
     if (proc->postmortem_output) {
         release((void*)proc->postmortem_output);
         proc->postmortem_output = 0;
         proc->postmortem_output_size = 0;
     }
-    if (proc->output && proc->output_size) {
-        void *snapshot = zalloc(proc->output_size+1);
+    if (proc->output && output_size && output_size <= PROC_STDIO_BUF) {
+        void *snapshot = zalloc(output_size+1);
         if (snapshot) {
-            memcpy(snapshot, (void*)proc->output, proc->output_size);
-            ((char*)snapshot)[proc->output_size] = 0;
+            memcpy(snapshot, (void*)proc->output, output_size);
+            ((char*)snapshot)[output_size] = 0;
             proc->postmortem_output = (kaddr_t)snapshot;
-            proc->postmortem_output_size = proc->output_size;
+            proc->postmortem_output_size = output_size;
         }
     }
 
     if (proc->debug_lines.ptr) {
         pfree((void*)proc->debug_lines.ptr, proc->debug_lines.size);
-        proc->debug_lines = (sizedptr){0};
+        proc->debug_lines = (sizedptr){};
     }
     if (proc->debug_line_str.ptr) {
         pfree((void*)proc->debug_line_str.ptr, proc->debug_line_str.size);
-        proc->debug_line_str = (sizedptr){0};
-    }
-
-    if (proc_opened_files) {
-        //irq_flags_t irq = irq_save_disable();
-        char proc_path[48] = {};
-        string_format_buf(proc_path, sizeof(proc_path), "/%i/out", pid);
-        uint64_t fid = reserve_fd_gid(proc_path);
-        module_file *out_file = (module_file*)hash_map_get(proc_opened_files, &fid, sizeof(fid));
-        if (out_file && (uintptr_t)out_file->file_buffer.buffer == (uintptr_t)proc->output) {
-            size_t snapshot_size = proc->output_size;
-            if (!snapshot_size) {
-                out_file->buf = 0;
-                out_file->file_buffer = (buffer){0};
-                out_file->file_size = 0;
-            } else {
-                void *snapshot = zalloc(snapshot_size+1);
-                if (snapshot) {
-                    memcpy(snapshot, (void*)proc->output, snapshot_size);
-                    ((char*)snapshot)[snapshot_size] = 0;
-                    out_file->buf = (uptr)snapshot;
-                    out_file->file_buffer = (buffer){
-                        .buffer = snapshot,
-                        .buffer_size = snapshot_size,
-                        .limit = snapshot_size,
-                        .options = buffer_opt_none,
-                        .cursor = 0,
-                    };
-                    out_file->file_size = snapshot_size;
-                } else {
-                    out_file->buf = 0;
-                    out_file->file_buffer = (buffer){0};
-                    out_file->file_size = 0;
-                }
-            }
-        }
-
-        string_format_buf(proc_path, sizeof(proc_path), "/%i/state", pid);
-        fid = reserve_fd_gid(proc_path);
-        module_file *state_file = (module_file*)hash_map_get(proc_opened_files, &fid, sizeof(fid));
-        if (state_file && (uintptr_t)state_file->file_buffer.buffer == (uintptr_t)&proc->state) {
-            process_state *snapshot = (process_state*)zalloc(sizeof(proc->state));
-            if (snapshot) {
-                *snapshot = STOPPED;
-                state_file->buf = (uptr)snapshot;
-                state_file->file_buffer = (buffer){
-                    .buffer = snapshot,
-                    .buffer_size = sizeof(proc->state),
-                    .limit = sizeof(proc->state),
-                    .options = buffer_opt_none,
-                    .cursor = 0,
-                };
-                state_file->file_size = sizeof(proc->state);
-            } else {
-                state_file->buf = 0;
-                state_file->file_buffer = (buffer){0};
-                state_file->file_size = 0;
-            }
-        }
-        //irq_restore(irq);
+        proc->debug_line_str = (sizedptr){};
     }
 
     if (proc->output) {
-        pfree((void*)proc->output, PROC_OUT_BUF);
+        pfree((void*)proc->output, PROC_STDIO_BUF);
         proc->output = 0;
         proc->output_size = 0;
     }
+    
+    if (proc->input) {
+        pfree((void*)proc->input, PROC_STDIO_BUF);
+        proc->input = 0;
+        proc->input_size = 0;
+    }
 
+#ifdef BUG_RESET_TTBR0
     if (proc->mm.ttbr0) {
         for (uint16_t i = 0; i < proc->mm.vma_count; i++) {
             vma *m = &proc->mm.vmas[i];
@@ -454,6 +439,7 @@ void reset_process(process_t *proc){
         }
         proc->mm.vma_count = 0;
     }
+#endif
 
     if (proc->alloc_map) {
         if (proc->mm.ttbr0) {
@@ -481,7 +467,6 @@ void reset_process(process_t *proc){
     proc->code = 0;
     proc->code_size = 0;
     proc->va = 0;
-    proc->out_fd = (file){0};
 
     proc->win_id = 0;
     proc->win_fb_va = 0;
@@ -511,14 +496,14 @@ void init_main_process(){
     kernel_proc->alloc_map = make_page_index();
     kernel_proc->state = BLOCKED;
 
-    new_thread(kernel_proc, &kernel_proc->main_thread, 0x205, 0);
+    if (!new_thread(kernel_proc, &kernel_proc->main_thread, 0x205, 0)) panic("kernel stack alloc failed", 0);
     
     kernel_proc->priority = PROC_PRIORITY_LOW;
     name_process(kernel_proc, "kernel");
     idle_proc->state = BLOCKED;
     idle_proc->priority = PROC_PRIORITY_LOW;
 
-    new_thread(idle_proc, &idle_proc->main_thread, 0x205, (uptr)idle_entry);
+    if (!new_thread(idle_proc, &idle_proc->main_thread, 0x205, (uptr)idle_entry)) panic("idle stack alloc failed", 0);
     name_process(idle_proc, "idle");
 
     proc_count++;
@@ -535,6 +520,8 @@ process_t* init_process(){
                 irq = irq_save_disable();
             }
             if (!process_has_runtime_state(proc)) {
+                if (proc->procfs.info.buffer) buffer_destroy(&proc->procfs.info);
+                proc->procfs = (procfs_files){};
                 if (proc->postmortem_output) {
                     release((void*)proc->postmortem_output);
                     proc->postmortem_output = 0;
@@ -575,7 +562,7 @@ process_t* init_process(){
     return proc;
 }
 
-void name_process(process_t *proc, const char *name){
+void name_process(process_t *proc, const char *name){//TEST: try making the name longer than 256 and ensure it's properly truncated and null-terminated
     if (!proc) return;
 
     memset(proc->name, 0, sizeof(proc->name));
@@ -608,7 +595,8 @@ void stop_process(uint16_t pid, int32_t exit_code){
     else 
         window_close_process(proc);
     
-    remove_sleeping_process(proc, pid);
+    remove_sleeping_process(pid);
+    remove_ready_process(pid);
     update_sleep_timer();
     if (!current) {
         irq_restore(irq);
@@ -631,8 +619,9 @@ void block_process(process_t *proc){
 }
 
 void resume_blocked_process(process_t *proc){
-    proc->suspended = false;
-    enqueue_ready_thread(&proc->main_thread);
+    irq_flags_t irq = irq_save_disable();
+    if (proc && proc->suspended && proc->state != STOPPED && !proc->pending_reset) proc->suspended = false;
+    irq_restore(irq);
 }
 
 uint16_t process_count(){
@@ -643,55 +632,60 @@ process_t *get_all_processes(){
     return process_list;
 }
 
+bool kernel_suspend(void (*schedule)(uint64_t), uint64_t arg){
+    if (!schedule || syscall_depth || !get_current_privilege() || scheduler_in_idle()) return false;
+    thread_t* t = get_current_thread();
+    if (!t || t->state != RUNNING || t->special_mm) return false;
+    uint64_t daif, spsel;
+    asm volatile ("mrs %0, daif":"=r"(daif));
+    asm volatile ("mrs %0, spsel":"=r"(spsel));
+    if ((daif & (1ULL << 7)) || !spsel) return false;
+    kernel_suspend_ctx(schedule, arg);
+    return true;
+}
+
 void sleep_thread(uint64_t msec){
-    irq_flags_t irq = irq_save_disable();
+    disable_interrupt();
+    thread_t* current_thread = (thread_t*)cpec;
+    if (!current_thread || current_proc == idle_proc || current_thread->state != RUNNING) panic("Invalid sleeping thread", cpec);
 
     if (!msec) {
         switch_proc(YIELD);
-        irq_restore(irq);
         return;
     }
 
-    uint64_t wake_at = timer_now_msec() + msec;
-    thread_t *current_thread = (thread_t*)cpec;
+    uint64_t now = timer_now_msec();
+    uint64_t wake_at = msec > UINT64_MAX - now ? UINT64_MAX : now + msec;
     current_thread->state = SLEEPING;
     current_thread->wake_at_msec = wake_at;
 
-    linked_list_node_t *it = sleeping_list.head, *prev = 0;
-    while (it) {
-        thread_t *cur = (thread_t*)it->data;
-        if (!cur || cur->wake_at_msec > wake_at) break;
-        prev = it;
-        it = it->next;
-    }
+    thread_t **it = &sleeping_head;
+    while (*it && (*it)->wake_at_msec <= wake_at) it = &(*it)->sleep_next;
 
-    linked_list_insert_after(&sleeping_list, prev, current_thread);
-    if (sleeping_list.head && sleeping_list.head->data == current_thread){
-        virtual_timer_reset(msec);
-        virtual_timer_enable();
-    }
+    current_thread->sleep_next = *it;
+    *it = current_thread;
+    if (sleeping_head == current_thread) update_sleep_timer();
     switch_proc(YIELD);
-    irq_restore(irq);
 }
 
 void wake_processes(){
     irq_flags_t irq = irq_save_disable();
     uint64_t now = timer_now_msec();
-    while (sleeping_list.head) {
-        thread_t *t = (thread_t*)sleeping_list.head->data;
+    while (sleeping_head) {
+        thread_t *t = sleeping_head;
 
-        if (!t) {
-            linked_list_pop_front(&sleeping_list);
-            continue;
-        }
+        if (t->state == SLEEPING && t->wake_at_msec > now) break;
+        sleeping_head = t->sleep_next;
 
-        if (t->wake_at_msec > now) break;
-        t = (thread_t*)linked_list_pop_front(&sleeping_list);
+        t->sleep_next = 0;
+        t->wake_at_msec = 0;
 
-        if (t) {
-            t->wake_at_msec = 0;
-
-            if (t->state != STOPPED) enqueue_ready_thread(t);
+        if (t->state != SLEEPING) continue;
+        process_t *proc = get_proc_by_pid(t->pid);
+        if (!proc || proc->state == STOPPED || proc->pending_reset) t->state = STOPPED;
+        else {
+            t->state = BLOCKED;
+            enqueue_ready_thread(t);
         }
     }
 
@@ -699,15 +693,40 @@ void wake_processes(){
     irq_restore(irq);
 }
 
-void schedule_thread(process_t *proc, thread_t *t){
-    enqueue_ready_thread(t);
+bool schedule_thread(process_t *proc, thread_t *t){
+    irq_flags_t irq = irq_save_disable();
+    bool scheduled = false;
+    if (proc && t && proc->id == t->pid && proc->state != STOPPED && !proc->pending_reset && t->state == BLOCKED) {
+        enqueue_ready_thread(t);
+        scheduled = t->state == READY;
+    }
+    irq_restore(irq);
+    return scheduled;
 }
 
 thread_t* new_thread(process_t *proc, thread_t *addr, u64 spsr, uptr entry_point){
+    if (!proc || !addr) return 0;
     if (addr != &proc->main_thread) spsr = proc->spsr;
     else proc->spsr = spsr;
-    stack_t stack = new_stack(proc);
-    if (!proc || !stack.top || !stack.size || !addr) return 0;
+    bool privileged = is_privileged(proc);
+    fp_context_t *fprs = addr->fprs;
+    bool allocated = !privileged && !fprs;
+    if (allocated){
+        fprs = proc_alloc(sizeof(*fprs));
+        if (!fprs) return 0;
+    }
+    bool reuse_stack = privileged && addr->signal_entry && addr->state == STOPPED;
+    stack_t stack = reuse_stack ? addr->stack_info : new_stack(proc);
+    if (!stack.top || !stack.size) { 
+        if (allocated) release(fprs);
+        return 0;
+    }
+    if (privileged && !reuse_stack){
+        fprs = (fp_context_t*)(stack.top - stack.size);
+        stack.size -= sizeof(*fprs);
+        stack.max -= sizeof(*fprs);
+    }
+    memset(fprs, 0, sizeof(*fprs));
     *addr = (thread_t){
         .pc = entry_point,
         .pid = proc->id,
@@ -715,23 +734,14 @@ thread_t* new_thread(process_t *proc, thread_t *addr, u64 spsr, uptr entry_point
         .sp = stack.top,
         .stack_info = stack,
         .spsr = spsr,
-        .tid = ++proc->thread_ids
-        // .state = BLOCKED,
+        .fprs = fprs,
+        .tid = addr->signal_entry ? addr->tid : ++proc->thread_ids,
+        .state = BLOCKED,
+        .signal_entry = addr->signal_entry
     };
-    addr->regs[30] = is_privileged(proc) ? (uptr)kernel_thread_return_trampoline : proc->shared_page+sizeof(u32);
+    if (is_privileged(proc)) {
+        if (addr == &proc->main_thread) addr->regs[30] = (uptr)kernel_process_return_trampoline;
+        else addr->regs[30] = (uptr)kernel_thread_return_trampoline;
+    } else addr->regs[30] = proc->shared_page+sizeof(u32);
     return addr;
-}
-
-bool load_process_module(process_t *p, system_module *m, bool global){//TODO: this doesn't belong here
-    if (!p->permissions.owned_fs_id) p->permissions.owned_fs_id = register_fs_id();
-    module_root *root = get_fs_for_id(p->permissions.fs_id);
-    system_module *mod = zalloc(sizeof(system_module));
-    memcpy(mod, m, sizeof(system_module));
-    mod->name = string_from_literal(m->name).data;
-    mod->mount = string_from_literal(m->mount).data;
-    mod->owner = p->id;
-    bool ret = load_module_to(root, mod);
-    if (!ret) return false;
-    if (!global) return true;
-    return load_module(mod);
 }

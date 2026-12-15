@@ -7,8 +7,7 @@
 #include "exceptions/irq.h"
 #include "std/memory.h"
 #include "std/memory_access.h"
-#include "p9_helper.h"
-#include "filesystem/modules/module_loader.h"
+#include "modules/fs_isolation.h"
 
 #define VIRTIO_9P_ID 0x1009
 
@@ -62,7 +61,7 @@ FS_RESULT Virtio9PDriver::open_file(const char* path, file* descriptor){
     module_file *cached = (module_file*)hash_map_get(open_files, &fid, sizeof(uint64_t));
     if (cached) {
         cached->references++;
-        descriptor->size = cached->file_size;
+        descriptor->size = cached->file_buffer.buffer_size;
         irq_restore(irq);
         return FS_RESULT_SUCCESS;
     }
@@ -120,8 +119,6 @@ FS_RESULT Virtio9PDriver::open_file(const char* path, file* descriptor){
         if (mfile->serial != INVALID_FID) clunk(&np_dev, (uint32_t)mfile->serial);
         if (mfile->file_buffer.buffer) kfree(mfile->file_buffer.buffer, mfile->file_buffer.buffer_size ? mfile->file_buffer.buffer_size : 1);
     }
-    mfile->file_size = size;
-    mfile->buf = (uptr)file;
     mfile->file_buffer = (buffer){
         .buffer = file,
         .buffer_size = size,
@@ -130,7 +127,6 @@ FS_RESULT Virtio9PDriver::open_file(const char* path, file* descriptor){
         .cursor = 0,
         .data_type = 0,
     };
-    mfile->ignore_cursor = false;
     mfile->fid = descriptor->id;
     mfile->serial = f;
     mfile->references++;
@@ -143,19 +139,19 @@ size_t Virtio9PDriver::read_file(file *descriptor, void* buf, size_t size){
     module_file *mfile = (module_file*)hash_map_get(open_files, &descriptor->id, sizeof(uint64_t));
     irq_restore(irq);
     if (!mfile) return 0;
-    if (!sync_file(mfile) && !mfile->file_buffer.buffer && mfile->file_size) return 0;
-    if (descriptor->cursor > mfile->file_size) return 0;
-    if (size > mfile->file_size-descriptor->cursor) size = mfile->file_size-descriptor->cursor;
+    if (!sync_file(mfile) && !mfile->file_buffer.buffer && mfile->file_buffer.buffer_size) return 0;
+    if (descriptor->cursor > mfile->file_buffer.buffer_size) return 0;
+    if (size > mfile->file_buffer.buffer_size-descriptor->cursor) size = mfile->file_buffer.buffer_size-descriptor->cursor;
     memcpy(buf, (char*)mfile->file_buffer.buffer + descriptor->cursor, size);
     descriptor->cursor += size;
-    descriptor->size = mfile->file_size;
+    descriptor->size = mfile->file_buffer.buffer_size;
     return size;
 }
 
 size_t Virtio9PDriver::write_file(file *descriptor, const char* buf, size_t size){
     module_file *mfile  = (module_file*)hash_map_get(open_files, &descriptor->id, sizeof(uint64_t));
     if (!mfile) return 0;
-    if (mfile->read_only) return 0;
+    if (mfile->file_buffer.options & buffer_read_only) return 0;
 
     size_t start = descriptor->cursor;
     size_t written = write((u32)mfile->serial, start, size, buf);
@@ -165,21 +161,20 @@ size_t Virtio9PDriver::write_file(file *descriptor, const char* buf, size_t size
     if (end > mfile->file_buffer.buffer_size) {
         void *new_buf = kalloc(np_dev.memory_page, end ? end : 1, ALIGN_64B, MEM_PRIV_KERNEL);
         if (new_buf) {
-            if (mfile->file_buffer.buffer && mfile->file_size) memcpy(new_buf, mfile->file_buffer.buffer, mfile->file_size);
+            if (mfile->file_buffer.buffer && mfile->file_buffer.buffer_size) memcpy(new_buf, mfile->file_buffer.buffer, mfile->file_buffer.buffer_size);
             if (mfile->file_buffer.buffer) kfree(mfile->file_buffer.buffer, mfile->file_buffer.buffer_size ? mfile->file_buffer.buffer_size : 1);
 
             mfile->file_buffer.buffer = new_buf;
             mfile->file_buffer.buffer_size = end;
-            mfile->buf = (uptr)new_buf;
         }
     }
 
-    if (end > mfile->file_size) mfile->file_size = end;
-    mfile->file_buffer.limit = mfile->file_size;
+    if (end > mfile->file_buffer.buffer_size) mfile->file_buffer.buffer_size = end;
+    mfile->file_buffer.limit = mfile->file_buffer.buffer_size;
 
     if (mfile->file_buffer.buffer && start + written <= mfile->file_buffer.buffer_size) memcpy((char*)mfile->file_buffer.buffer + start, buf, written);
 
-    descriptor->size = mfile->file_size;
+    descriptor->size = mfile->file_buffer.buffer_size;
     return written;
 }
 
@@ -227,10 +222,10 @@ size_t Virtio9PDriver::list_contents(const char *path, void* buf, size_t size, u
 bool Virtio9PDriver::truncate(file *descriptor){
     module_file *mfile  = (module_file*)hash_map_get(open_files, &descriptor->id, sizeof(uint64_t));
     if (!mfile) return false;
-    if (mfile->read_only) return false;
+    if (mfile->file_buffer.options & buffer_read_only) return false;
     if (!set_attribute((u32)mfile->serial, P9_SETATTR_SIZE, descriptor->size)) return false;
     if (!sync_file(mfile)) return false;
-    descriptor->size = mfile->file_size;
+    descriptor->size = mfile->file_buffer.buffer_size;
     if (descriptor->cursor > descriptor->size) descriptor->cursor = descriptor->size;
     return true;
 }
@@ -520,8 +515,6 @@ bool Virtio9PDriver::sync_file(module_file *mfile){
         mfile->file_buffer.buffer = 0;
         mfile->file_buffer.buffer_size = 0;
         mfile->file_buffer.limit = 0;
-        mfile->buf = 0;
-        mfile->file_size = 0;
         return true;
     }
 
@@ -545,9 +538,89 @@ bool Virtio9PDriver::sync_file(module_file *mfile){
     }
 
     mfile->file_buffer.limit = new_size;
-    mfile->buf = (uptr)mfile->file_buffer.buffer;
-    mfile->file_size = new_size;
+    mfile->file_buffer.buffer_size = new_size;
     return true;
+}
+
+u32 Virtio9PDriver::create_dir_inside(string_slice name, u32 parent){
+    string s = string_from_literal_length(name.data, name.length);
+    u32 new_fs = walk_dir(parent, s.data);
+    if (new_fs == UINT32_MAX){
+        t_mkdir *cmd = make_p9_mkdir_packet(s.data, parent);
+        void* resp = make_p9_response_buffer();
+        virtio_buf b[2] = {VBUF(cmd, read_unaligned32(&cmd->header.size), 0), VBUF(resp, sizeof(r_mkdir), VIRTQ_DESC_F_WRITE)};
+        virtio_send_nd(&np_dev, b, 2);
+    
+        p9_free(cmd);
+    
+        if (!check_9p_success(resp)){
+            p9_free(resp);
+            return INVALID_FID;
+        }
+        
+        new_fs = walk_dir(parent, s.data);
+    }
+    string_free(s);
+    return new_fs;
+}
+
+u32 Virtio9PDriver::create_dir(string_slice name){
+    if (name.length && *name.data == '/') {
+        name.data++;
+        name.length--;
+    }
+    u32 fs = root;
+    
+    string_splitter split = make_string_splitter_slice(name, '/', true);
+    while (string_splitter_advance(&split)){
+        string_slice sl = string_splitter_get_current(&split);
+        fs = create_dir_inside(sl, fs);
+        if (fs == INVALID_FID) return INVALID_FID;
+    }
+    
+    if (fs == root)
+        fs = walk_dir(fs, (char*)".");
+    
+    return fs;
+}
+
+bool Virtio9PDriver::create_file(string_slice name){
+    char *c = 0;
+    for (c = (char*)(name.data+name.length-1); c >= name.data; c--){
+        if (*c == '/') break;
+    }
+    string_slice dir = (string_slice){.data = name.data, .length = (uptr)c-(uptr)name.data};
+    string_slice file = (string_slice){.data = c, .length = name.length - dir.length};
+    if (file.length <= 1) return false;
+    file.data++;
+    file.length--;
+    u32 parent = create_dir(dir);
+    
+    string s = string_from_slice(file);
+    
+    t_create *cmd = make_p9_create_packet(s.data, parent);
+    void* resp = make_p9_response_buffer();
+    virtio_buf b[2] = {VBUF(cmd, read_unaligned32(&cmd->header.size), 0), VBUF(resp, sizeof(r_create), VIRTQ_DESC_F_WRITE)};
+    virtio_send_nd(&np_dev, b, 2);
+
+    p9_free(cmd);
+    string_free(s);
+
+    if (!check_9p_success(resp)){
+        p9_free(resp);
+        return false;
+    }
+    
+    return true;
+}
+
+bool Virtio9PDriver::create(const char *path, fs_entry_type type){
+    switch (type){
+        case entry_invalid: return false;
+        case entry_file: return create_file(slice_from_literal(path));
+        case entry_directory: return create_dir(slice_from_literal(path)) != INVALID_FID;
+    }
+    return false;
 }
 
 Virtio9PDriver *p9Driver;
@@ -592,6 +665,10 @@ bool shared_truncate(file *descriptor){
     return p9Driver->truncate(descriptor);
 }
 
+bool shared_create(const char *path, fs_entry_type type){
+    return p9Driver->create(path, type);
+}
+
 system_module p9_fs_module = (system_module){
     .name = "9PFS",
     .mount = "home",
@@ -606,6 +683,9 @@ system_module p9_fs_module = (system_module){
     .truncate = shared_truncate,
     .getstat = shared_stat,
     .readdir = shared_readdir,
+    .transform = 0,
+    .create = shared_create,
+    //.permissions = fs_permission_shared,
     .alias_info = {}
 };
 

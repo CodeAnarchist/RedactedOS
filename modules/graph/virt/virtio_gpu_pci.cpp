@@ -1,9 +1,9 @@
 #include "virtio_gpu_pci.hpp"
 #include "pci.h"
 #include "console/kio.h"
-#include "ui/draw/draw.h"
+#include "draw/draw.h"
 #include "std/std.h"
-#include "theme/theme.h"
+#include "input/input_dispatch.h"
 #include "memory/page_allocator.h"
 #include "sysregs.h"
 #include "fw/fw_cfg.h"
@@ -29,6 +29,7 @@
 #define VIRTIO_GPU_FLAG_FENCE   (1 << 0)
 
 #define BPP 4
+#define CURSOR_SIZE (CURSOR_WIDTH * CURSOR_HEIGHT * BPP)
 
 #define CONTROL_QUEUE 0
 #define CURSOR_QUEUE 1
@@ -84,6 +85,7 @@ bool VirtioGPUDriver::init(gpu_size preferred_screen_size){
         .height = screen_size.height,
         .dirty_count = 0,
         .full_redraw = 0,
+        .display_scale = 1,
     };
 
     uint32_t capset_count = gpu_dev.device_cfg[12];
@@ -182,8 +184,8 @@ bool VirtioGPUDriver::create_2d_resource(uint32_t resource_id, gpu_size size) {
     virtio_2d_resource* cmd = (virtio_2d_resource*)kalloc(gpu_dev.memory_page, sizeof(virtio_2d_resource), ALIGN_4KB, MEM_PRIV_KERNEL);
     
     cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_CREATE_2D;
-    cmd->hdr.flags = 0;
-    cmd->hdr.fence_id = VIRTIO_GPU_FLAG_FENCE;
+    cmd->hdr.flags = VIRTIO_GPU_FLAG_FENCE;
+    cmd->hdr.fence_id = 0;
     cmd->hdr.ctx_id = 0;
     cmd->hdr.ring_idx = 0;
     cmd->hdr.padding[0] = 0;
@@ -230,8 +232,8 @@ bool VirtioGPUDriver::attach_backing(uint32_t resource_id, sizedptr ptr) {
     virtio_backing_cmd* cmd = (virtio_backing_cmd*)kalloc(gpu_dev.memory_page, sizeof(virtio_backing_cmd), ALIGN_4KB, MEM_PRIV_KERNEL);
 
     cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING;
-    cmd->hdr.flags = 0;
-    cmd->hdr.fence_id = VIRTIO_GPU_FLAG_FENCE;
+    cmd->hdr.flags = VIRTIO_GPU_FLAG_FENCE;
+    cmd->hdr.fence_id = 0;
     cmd->hdr.ctx_id = 0;
     cmd->hdr.ring_idx = 0;
     cmd->hdr.padding[0] = 0;
@@ -314,6 +316,7 @@ bool VirtioGPUDriver::set_scanout() {
 bool VirtioGPUDriver::transfer_to_host(uint32_t resource_id, gpu_rect rect) {
     if (!trans_cmd)
         trans_cmd = (virtio_transfer_cmd*)kalloc(gpu_dev.memory_page, sizeof(virtio_transfer_cmd), ALIGN_4KB, MEM_PRIV_KERNEL);
+    if (!trans_cmd) return false;
     
     trans_cmd->hdr.type = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D;
     trans_cmd->hdr.flags = VIRTIO_GPU_FLAG_FENCE;
@@ -328,36 +331,43 @@ bool VirtioGPUDriver::transfer_to_host(uint32_t resource_id, gpu_rect rect) {
     trans_cmd->rect.y = rect.point.y;
     trans_cmd->rect.width = rect.size.width;
     trans_cmd->rect.height = rect.size.height;
+    trans_cmd->offset = resource_id == fb_resource_id ? ((uint64_t)rect.point.y * screen_size.width + rect.point.x) * BPP : 0;
+    trans_cmd->padding = 0;
 
     if (!trans_resp)
         trans_resp = (virtio_gpu_ctrl_hdr*)kalloc(gpu_dev.memory_page, sizeof(virtio_gpu_ctrl_hdr), ALIGN_4KB, MEM_PRIV_KERNEL);
+    if (!trans_resp) return false;
 
     virtio_buf b[2] = {VBUF(trans_cmd, sizeof(virtio_transfer_cmd), 0), VBUF(trans_resp, sizeof(virtio_gpu_ctrl_hdr), VIRTQ_DESC_F_WRITE)};
-    return virtio_send_nd(&gpu_dev, b, 2);
+    return virtio_send_nd(&gpu_dev, b, 2) && trans_resp->type == VIRTIO_GPU_RESP_OK_NODATA;
 }
 
 void VirtioGPUDriver::flush() {
 
-    if (last_cursor_type != current_cursor_type){
-        setup_cursor();
-        update_cursor(0, 0, true);
+    if (cursor_ready && (last_cursor_type == cursor_invalid || last_cursor_type != current_cursor_type)){
+        gpu_point pos = get_mouse_pos();
+        update_cursor(pos.x, pos.y, true);
     }
 
+    if (!ctx.full_redraw && !ctx.dirty_count) return;
     if (ctx.full_redraw) {
-        transfer_to_host(fb_resource_id, (gpu_rect){{0,0},{screen_size.width,screen_size.height}});
+        if (!transfer_to_host(fb_resource_id, (gpu_rect){{0,0},{screen_size.width,screen_size.height}})) return;
     } else {
         for (uint32_t i = 0; i < ctx.dirty_count; i++) {
             gpu_rect r = ctx.dirty_rects[i];
-            transfer_to_host(fb_resource_id, r);
+            if (!transfer_to_host(fb_resource_id, r)) return;
         }
     }
     
     if (!flush_cmd)
         flush_cmd = (virtio_flush_cmd*)kalloc(gpu_dev.memory_page, sizeof(virtio_flush_cmd), ALIGN_4KB, MEM_PRIV_KERNEL);
+    if (!flush_cmd) return;
     
     flush_cmd->hdr.type = VIRTIO_GPU_CMD_RESOURCE_FLUSH;
-    flush_cmd->hdr.flags = 0;
+    flush_cmd->hdr.flags = VIRTIO_GPU_FLAG_FENCE;
     flush_cmd->hdr.fence_id = 0;
+    flush_cmd->hdr.ctx_id = 0;
+    flush_cmd->hdr.ring_idx = 0;
     flush_cmd->hdr.padding[0] = 0;
     flush_cmd->hdr.padding[1] = 0;
     flush_cmd->hdr.padding[2] = 0;
@@ -370,9 +380,12 @@ void VirtioGPUDriver::flush() {
     
     if (!flush_resp)
         flush_resp = (virtio_gpu_ctrl_hdr*)kalloc(gpu_dev.memory_page, sizeof(virtio_gpu_ctrl_hdr), ALIGN_4KB, MEM_PRIV_KERNEL);
+    if (!flush_resp) return;
     
     virtio_buf b[2] = {VBUF(flush_cmd, sizeof(virtio_flush_cmd), 0), VBUF(flush_resp, sizeof(virtio_gpu_ctrl_hdr), VIRTQ_DESC_F_WRITE)};
-    virtio_send_nd(&gpu_dev, b, 2);
+    if (!virtio_send_nd(&gpu_dev, b, 2) || flush_resp->type != VIRTIO_GPU_RESP_OK_NODATA) return;
+    ctx.dirty_count = 0;
+    ctx.full_redraw = false;
 }
 
 struct virtio_gpu_get_capset_info { 
@@ -458,32 +471,43 @@ draw_ctx* VirtioGPUDriver::get_ctx(){
     return &ctx;
 }
 
-uint32_t VirtioGPUDriver::new_cursor(uint32_t color){
-    uint32_t id = new_resource_id();
-    size_t cursor_size = 64*64*BPP;
-    create_2d_resource(id, {64,64});
-    draw_ctx ctx = get_cursor();
-    fb_draw_cursor(&ctx, color);
-    attach_backing(id, (sizedptr){VIRT_TO_PHYS((uintptr_t)ctx.fb), cursor_size});
-    transfer_to_host(id, {{0,0},{64,64}});
-    return id;
+bool VirtioGPUDriver::new_cursor(){
+    if (!cursor_backing) {
+        cursor_backing = (color*)palloc(CURSOR_SIZE, MEM_PRIV_KERNEL, MEM_RW, true);
+        if (!cursor_backing) return false;
+    }
+    if (!cursor_resource_id){
+        uint32_t id = new_resource_id();
+        if (!create_2d_resource(id, {CURSOR_WIDTH, CURSOR_HEIGHT})) return false;
+        cursor_resource_id = id;
+    }
+    cursor_backing_attached = attach_backing(cursor_resource_id, (sizedptr){VIRT_TO_PHYS(cursor_backing), CURSOR_SIZE});
+    return cursor_backing_attached;
 }
 
 void VirtioGPUDriver::setup_cursor()
 {
-    //TODO: clear old cursor
-    cursor_pressed_resource_id = new_cursor(system_theme.cursor_color_selected);
-    cursor_unpressed_resource_id = new_cursor(system_theme.cursor_color_deselected);
-    last_cursor_type = current_cursor_type;
-    last_cursor_type = current_cursor_type; 
-    set_cursor_pressed(false);
+    cursor_ready = true;
 }   
 
 void VirtioGPUDriver::update_cursor(uint32_t x, uint32_t y, bool full)
 {
-    select_queue(&gpu_dev, CURSOR_QUEUE);
+    cursor_ready = true;
+    if (!cursor_backing_attached && !new_cursor()) return;
 
+    if (full || last_cursor_type == cursor_invalid || last_cursor_type != current_cursor_type) {
+        last_cursor_type = cursor_invalid;
+        draw_ctx src = get_cursor_for_state(cursor_pressed);
+        memcpy(cursor_backing, src.fb, CURSOR_SIZE);
+        if (!transfer_to_host(cursor_resource_id, {{0,0},{CURSOR_WIDTH,CURSOR_HEIGHT}})) return;
+        full = true;
+    }
+
+    if (!full && cursor_cmd && cursor_cmd->pos.x == x && cursor_cmd->pos.y == y) return;
     if (!cursor_cmd) cursor_cmd = (virtio_gpu_update_cursor*)kalloc(gpu_dev.memory_page, sizeof(virtio_gpu_update_cursor), ALIGN_4KB, MEM_PRIV_KERNEL);
+    if (!cursor_resp) cursor_resp = (virtio_gpu_ctrl_hdr*)kalloc(gpu_dev.memory_page, sizeof(virtio_gpu_ctrl_hdr), ALIGN_4KB, MEM_PRIV_KERNEL);
+    if (!cursor_cmd || !cursor_resp) return;
+    select_queue(&gpu_dev, CURSOR_QUEUE);
     
     cursor_cmd->hdr.type = full ? VIRTIO_GPU_CMD_UPDATE_CURSOR : VIRTIO_GPU_CMD_MOVE_CURSOR;
     cursor_cmd->hdr.flags = 0;
@@ -497,17 +521,20 @@ void VirtioGPUDriver::update_cursor(uint32_t x, uint32_t y, bool full)
     cursor_cmd->pos.x = x;
     cursor_cmd->pos.y = y;
     cursor_cmd->resource_id = cursor_resource_id;
-
-    if (!cursor_resp)
-        cursor_resp = (virtio_gpu_ctrl_hdr*)kalloc(gpu_dev.memory_page, sizeof(virtio_gpu_ctrl_hdr), ALIGN_4KB, MEM_PRIV_KERNEL);
+    cursor_cmd->pos.padding = 0;
+    cursor_cmd->hot_x = -cursor_offset.x;
+    cursor_cmd->hot_y = -cursor_offset.y;
+    cursor_cmd->padding = 0;
 
     virtio_buf b[2] = {VBUF(cursor_cmd, sizeof(virtio_gpu_update_cursor), 0), VBUF(cursor_resp, sizeof(virtio_gpu_ctrl_hdr), VIRTQ_DESC_F_WRITE)};
-    virtio_send_nd(&gpu_dev, b, 2);
+    last_cursor_type = virtio_send_nd(&gpu_dev, b, 2) ? current_cursor_type : cursor_invalid;
     select_queue(&gpu_dev, CONTROL_QUEUE);
 }
 
 void VirtioGPUDriver::set_cursor_pressed(bool pressed){
-    cursor_resource_id = pressed ? cursor_pressed_resource_id : cursor_unpressed_resource_id;
+    if (cursor_pressed == pressed) return;
+    cursor_pressed = pressed;
+    if (cursor_is_fallback()) last_cursor_type = cursor_invalid;
 }
 
 void VirtioGPUDriver::create_window(uint32_t x, uint32_t y, uint32_t width, uint32_t height, draw_ctx *new_ctx){

@@ -1,12 +1,12 @@
+#include "asm.inc"
 #include "sysregs.h"
 
-.global boot_mmu_enter
 .extern boot_vectors_el1
 .extern kernel_main
 .extern ksp
 .section .boot.text, "ax"
 
-boot_mmu_enter:
+func boot_mmu_enter
     msr mair_el1, x0
     msr tcr_el1, x1
     dsb ish
@@ -32,3 +32,4 @@ boot_mmu_enter:
     mov x0, x4
     mov x1, x5
     bl kernel_main
+endfunc boot_mmu_enter

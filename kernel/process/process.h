@@ -13,10 +13,13 @@ extern "C" {
 #include "signals/signals.h"
 #include "environment/environment.h"
 #include "files/jobs.h"
+#include "access/authorize.h"
+#include "process_fs.h"
+#include "debug/proc.h"
 
 #define INPUT_BUFFER_CAPACITY 64
 #define PACKET_BUFFER_CAPACITY 128
-#define PROC_OUT_BUF 0x10000
+#define PROC_STDIO_BUF 0x10000
 
 typedef struct {
     volatile u32 write_index;
@@ -42,19 +45,10 @@ typedef struct {
     sizedptr entries[PACKET_BUFFER_CAPACITY];
 } packet_buffer_t;
 
-#define MAX_PROC_NAME_LENGTH 256
-
-#define SIGNAL_BUFFER_CAPACITY 64
-
-typedef struct {
-    volatile u32 write_index;
-    volatile u32 read_index;
-    signal_info_t entries[SIGNAL_BUFFER_CAPACITY];
-} signal_buffer_t;
-
 typedef struct {
     u64 fs_id;//Filesystem this process has access to
     u64 owned_fs_id;//Filesystem this process owns, not automapped to fs_id due to isolation not being enforced yet
+    auth_token auth_id;
 } system_permissions;
 
 typedef enum { STOPPED, READY, RUNNING, BLOCKED, SLEEPING } process_state;
@@ -65,23 +59,45 @@ typedef struct {
     size_t size;
 } stack_t;
 
+typedef union {
+    struct {
+        u32 pid: 16;
+        u32 tid: 16;
+    };
+    u32 addr;
+} proc_addr;
+
+typedef struct {
+    u64 regs[32][2]; //q0-q31
+    u64 fpcr, fpsr;
+} fp_context_t;
+
 struct thread_t {
     uint64_t regs[31]; // x0–x30
     uintptr_t sp;
     uintptr_t pc;
     uint64_t spsr; 
+    fp_context_t *fprs;
     //Not used in context saving
     stack_t stack_info;
-    uptr kstack_top;
+    uptr *special_mm;
     u16 pid;
     u16 tid;
     process_state state;
     u64 wake_at_msec;
-    thread_t *next;
     job_id_t job_id;
+    proc_addr inspector;
+    thread_t *next;
+    thread_t *sleep_next;
+    uptr signal_entry;
 };
 
-struct process_t {
+#ifndef __cplusplus
+_Static_assert(offsetof(thread_t, fprs) == 8 * 34 && offsetof(fp_context_t, fpcr) == 16 * 32 && 
+    offsetof(fp_context_t, fpsr) == 16 * 32 + 8 && sizeof(fp_context_t) == 16 * 33, "invaldi fp context layout");
+#endif
+
+struct process_t { // TODO: This structure is way bigger than it needs to be, use buffers and pointers more ffs, especially mm
     thread_t main_thread;
     uint16_t id;
     bool suspended;
@@ -90,9 +106,12 @@ struct process_t {
     size_t output_size;
     kaddr_t postmortem_output;
     size_t postmortem_output_size;
+    
+    kaddr_t input;
+    size_t input_size;
+    
     uint16_t procfs_refs;
     bool pending_reset;
-    file out_fd;
     int32_t exit_code;
     bool focused;
     paddr_t code;
@@ -109,12 +128,15 @@ struct process_t {
     __attribute__((aligned(16))) thread_t signal_handlers[NUMBER_SIGNALS];
     uint8_t priority;
     system_permissions permissions;
+    resource resource_id;
     uint16_t win_id;
     uaddr_t win_fb_va;
     paddr_t win_fb_phys;
     uint64_t win_fb_size;
     char *bundle;
     char name[MAX_PROC_NAME_LENGTH];
+    char bundle_id[MAX_PROC_BUNDLE_ID];
+    u8 bundle_id_len;
     sizedptr debug_lines;
     sizedptr debug_line_str;
     thread_t fs_thread;
@@ -122,6 +144,7 @@ struct process_t {
     int thread_count;
     int thread_ids;
     environment_data environment;
+    procfs_files procfs;
     uptr shared_page;
     process_t *process_next;
 };

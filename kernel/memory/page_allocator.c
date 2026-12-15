@@ -97,7 +97,10 @@ void pfree(void* ptr, uint64_t size) {
     uint64_t pages = count_pages(size,PAGE_SIZE);
     uint64_t addr = VIRT_TO_PHYS((uint64_t)ptr);
     addr /= PAGE_SIZE;
-    if (addr < alloc_min_page || addr + pages > alloc_max_page) panic("pfree out of range", (uintptr_t)ptr);
+    if (addr < alloc_min_page || addr >= alloc_max_page || pages > alloc_max_page-addr) { 
+        kprintf("[pfree] ptr=%p size=%llx pages=%llx min=%llx max=%llx", ptr, size, pages, alloc_min_page, alloc_max_page);
+        panic("pfree out of range", (uintptr_t)ptr);
+    }
 
     for (uint64_t i = 0; i < pages; i++){
         uint64_t index = addr + i;

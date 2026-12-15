@@ -1,4 +1,5 @@
 include common.mk
+include feature_flags.mk
 
 OS      := $(shell uname)
 FS_DIRS := fs/redos/system
@@ -11,7 +12,7 @@ endif
 
 .PHONY: all modules kernel shared user tools clean raspi virt run debug dump prepare-fs help install docs
 
-all: kshared modules kernel shared user tools libs docs
+all: kshared modules kernel shared user tools libs services docs
 	@echo "Build complete."
 	./createfs
 
@@ -22,9 +23,9 @@ modules: kshared
 	$(MAKE) -C modules XHCI_CTX_SIZE=$(XHCI_CTX_SIZE) QEMU=$(QEMU) TEST=$(TEST) DRIVER_TARGET=$(MODE)
 
 shared: 
-	$(MAKE) -C shared BUILD_DIR=./build
+	$(MAKE) -C shared BUILD_DIR=./.build
 
-user: shared prepare-fs
+user: shared libs prepare-fs
 	$(MAKE) -C user
 
 kernel: kshared modules
@@ -32,6 +33,9 @@ kernel: kshared modules
 
 tools: shared libs prepare-fs
 	$(MAKE) -C tools
+
+services: shared libs prepare-fs
+	$(MAKE) -C services
 
 libs: shared
 	$(MAKE) -C libs
@@ -50,6 +54,7 @@ clean:
 	$(MAKE) -C tools  $@
 	$(MAKE) -C modules $@
 	$(MAKE) -C libs $@
+	$(MAKE) -C services $@
 	@echo "removing images"
 	$(RM) -f kernel.img kernel.elf disk.img dump trace serial.log gdb_net.log screenlog.0 dump.dtb
 	$(RM) -f logs/*.log fs/kernel.elf
@@ -75,6 +80,7 @@ dump:
 	$(ARCH)objdump -S -D kernel.elf > dump
 	$(MAKE) -C user $@
 	$(MAKE) -C tools $@
+	$(MAKE) -C services $@
 
 install:
 	$(MAKE) clean
@@ -88,6 +94,8 @@ install:
 prepare-fs:
 	@echo "creating dirs"
 	@mkdir -p $(FS_DIRS)
+	@mkdir -p $(FS_DIRS)/cursors
+	@$(if $(wildcard assets/cursors/*.bmp),cp assets/cursors/*.bmp $(FS_DIRS)/cursors)
 
 help:
 	@printf "usage:\n\

@@ -2,32 +2,20 @@
 
 #include "files/jobs.h"
 #include "process/process.h"
+#include "process/stack_manager.h"
 
-extern uptr job_kpec;
-extern uptr job_ksp;
-extern sizedptr job_kstack;
-extern void job_save_kernel();
-extern void save_kstack();
+u64 job_run(job_application_t application, system_module *mod);
 
 //TODO: if the owner is the current process, we can downgrade the syscall into a function call without async
 #define job_make(job_type,mod,action)\
-    thread_t kthread = {};\
-    job_kstack = (sizedptr){};\
-    job_kpec = (uptr)&kthread;\
-    if (!job_ksp) job_ksp = (uptr)ksp;\
-    job_save_kernel();\
-    print("KStack save to %llx",job_ksp);\
-    save_kstack();\
-    print("KStack saved to %llx of size %llx from %llx",job_kstack.ptr,job_kstack.size,ksp);\
-    process_t *owner_proc = get_proc_by_pid(mod->owner);\
     job_application_t app = (job_application_t){\
         .requesting_pid = get_current_proc()->id,\
         .requesting_tid = get_current_thread()->tid,\
-        .worker_pid = owner_proc->id,\
+        .worker_pid = mod->owner,\
         .type = job_type\
     };\
     action\
-    u64 j_ret = create_new_job(app, mod, &kthread);\
+    u64 j_ret = job_run(app, mod);\
     (void)j_ret;
 
 static inline void job_application_append_buffer(job_application_t *app, job_buffer buf){

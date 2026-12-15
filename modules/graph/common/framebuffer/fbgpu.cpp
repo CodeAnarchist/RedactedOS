@@ -1,7 +1,6 @@
 #include "fbgpu.hpp"
 #include "std/std.h"
 #include "console/kio.h"
-#include "theme/theme.h"
 #include "memory/page_allocator.h"
 #include "utils/cursor/cursor_manager.h"
 
@@ -9,10 +8,7 @@
 #define cursor_size cursor_dim*cursor_dim*bpp
 
 void FBGPUDriver::flush(){
-    if (last_cursor_type != current_cursor_type){
-        setup_cursor();
-        update_cursor(cursor_x, cursor_y, true);
-    }
+    restore_below_cursor();
     if (ctx.full_redraw) {
         uint32_t* tmp = back_framebuffer;
         back_framebuffer = framebuffer;
@@ -22,9 +18,7 @@ void FBGPUDriver::flush(){
         ctx.fb = (uint32_t*)back_framebuffer;
         ctx.dirty_count = 0;
         ctx.full_redraw = false;
-        cursor_x = 0;
-        cursor_y = 0;
-        cursor_updated = false;
+        draw_cursor();
         return;
     }
     
@@ -38,8 +32,8 @@ void FBGPUDriver::flush(){
             uint32_t dest_y = r.point.y + y;
             if (dest_y >= screen_size.height) break;
             
-            uint32_t* dst = (uint32_t*)&fb[dest_y * screen_size.width + r.point.x];
-            uint32_t* src = (uint32_t*)&bfb[dest_y * screen_size.width + r.point.x];
+            uint32_t* dst = (uint32_t*)&fb[dest_y * (stride / bpp) + r.point.x];
+            uint32_t* src = (uint32_t*)&bfb[dest_y * (stride / bpp) + r.point.x];
             
             uint32_t copy_width = r.size.width;
             if (r.point.x + copy_width > screen_size.width)
@@ -51,39 +45,59 @@ void FBGPUDriver::flush(){
     
     ctx.full_redraw = false;
     ctx.dirty_count = 0;
+    draw_cursor();
 }
 
 void FBGPUDriver::setup_cursor(){
-    cursor_pressed_ctx = get_cursor();
-    cursor_unpressed_ctx = get_cursor();
-    last_cursor_type = current_cursor_type; 
-    cursor_updated = true;
+    get_cursor();
 }
 
-#define cursor_loc(x,y,row) (((y + cy) * row) + (cx + x))
+#define cursor_loc(x,y,row) 
 
 void FBGPUDriver::restore_below_cursor(){
-    if (!ctx.full_redraw){
-        mark_dirty(&ctx, cursor_x, cursor_y, cursor_dim, cursor_dim);
-        flush();
+    if (cursor_updated && !ctx.full_redraw){
+        i32 x = cursor_x + drawn_cursor_offset.x;
+        i32 overfx = 0;
+        if (x < 0){
+            overfx = x;
+            x = 0;
+        }
+        i32 y = cursor_y + drawn_cursor_offset.y;
+        i32 overfy = 0;
+        if (y < 0){
+            overfy = y;
+            y = 0;
+        }
+        if (overfx > -cursor_dim && overfy > -cursor_dim) mark_dirty(&ctx, x, y, cursor_dim+overfx, cursor_dim+overfy);
     }
+    cursor_updated = false;
 }
 
 void FBGPUDriver::update_cursor(uint32_t x, uint32_t y, bool full){
-    if (x + cursor_dim >= screen_size.width || y + cursor_dim >= screen_size.height) return;
-    draw_ctx cursor_ctx = cursor_pressed ? cursor_pressed_ctx : cursor_unpressed_ctx;
-    if (cursor_updated){
-        restore_below_cursor();
-    }
-    for (unsigned int cy = 0; cy < cursor_dim; cy++){
-        for (unsigned int cx = 0; cx < cursor_dim; cx++){
-            uint32_t val = cursor_ctx.fb[cursor_loc(0, 0, cursor_dim)];
-            if (val)
-                framebuffer[cursor_loc(x, y, screen_size.width)] = val;
-        }
-    }
+    restore_below_cursor();
     cursor_x = x;
     cursor_y = y;
+    cursor_ready = true;
+    if (full) flush();
+}
+
+void FBGPUDriver::draw_cursor(){
+    if (!cursor_ready) return;
+    draw_ctx cursor_ctx = get_cursor_for_state(cursor_pressed);
+    drawn_cursor_offset = cursor_offset;
+    for (i32 cy = 0; cy < cursor_dim; cy++){
+        for (i32 cx = 0; cx < cursor_dim; cx++){
+            uint32_t val = cursor_ctx.fb[((cy * cursor_dim) + cx)];
+            u8 alpha = val >> 24;
+            if (alpha){
+                i32 x_loc = cursor_x + drawn_cursor_offset.x + cx;
+                i32 y_loc = cursor_y + drawn_cursor_offset.y + cy;
+                if (y_loc < 0 || y_loc >= (i32)screen_size.height || x_loc < 0 || x_loc >= (i32)screen_size.width) continue;
+                uint32_t *dst = &framebuffer[(y_loc * (stride / bpp)) + x_loc];
+                *dst = alpha == 0xFF ? val : pixel_blend(val, *dst);
+            }
+        }
+    }
     cursor_updated = true;
 }
 

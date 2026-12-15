@@ -15,27 +15,37 @@
 #include "ui/color/color.h"
 #include "utils/cursor/cursor_manager.h"
 #include "menu.h"
+#include "filesystem/modules/fs_isolation.h"
+#include "overlay.h"
+#include "input/shortcuts.h"
+#include "access/authorize.h"
+#include "process/scheduler.h"
 
 typedef enum { right_move, left_move, down_move, up_move } dos_movement;
-u16 move_shortcuts[4];
-
 typedef enum { window_mode, doodle_mode, mode_count } dos_mode;
-u16 mode_shortcuts[mode_count];
-
-u16 sid_g = 0;
-u16 sid_f = 0;
-u16 newwin_s = 0;
-u16 copy_s = 0;
-u16 paste_s = 0;
 
 static dos_mode mode;
-static draw_ctx *dos_ctx;
+static u16 close_pid;
+static bool close_click;
+static gpu_point close_point;
+draw_ctx *dos_ctx;
+
+bool overlay_visible;
 
 extern float zoom_scale;
 
-static void draw_solid_window(window_frame *frame, draw_ctx *ctx, int_point fixed_point, gpu_size fixed_size, bool fill, bool use_shadows, bool focused){
-    int_point win_point = {fixed_point.x + BORDER_SIZE, fixed_point.y + BORDER_SIZE + TOOLBAR_HEIGHT};
-    gpu_size win_size = {fixed_size.width - (BORDER_SIZE*2), fixed_size.height - TOOLBAR_HEIGHT - (BORDER_SIZE*2)};
+static void draw_window(window_frame *frame){
+    int_point fixed_point = { global_win_offset.x + frame->x - BORDER_SIZE, global_win_offset.y + frame->y + (frame->is_aux ? TOOLBAR_HEIGHT-BORDER_SIZE : -BORDER_SIZE) };
+    gpu_size fixed_size = { frame->width + BORDER_SIZE*2, frame->height + BORDER_SIZE*2 + (frame->is_aux ? 0 : TOOLBAR_HEIGHT) };
+    fixed_point.x /= zoom_scale;
+    fixed_point.y /= zoom_scale;
+    fixed_size.width /= zoom_scale;
+    fixed_size.height /= zoom_scale;
+    bool check_close = close_click && !overlay_visible && mouse_in_rect((gpu_rect){fixed_point, fixed_size}, close_point);
+    if (check_close) close_pid = 0;
+    bool use_shadows = system_theme.use_window_shadows;
+    bool focused = focused_window == frame;
+    gpu_size win_size = {fixed_size.width - (BORDER_SIZE*2), fixed_size.height - (frame->is_aux ? 0 : TOOLBAR_HEIGHT) - (BORDER_SIZE*2)};
 
     if (use_shadows && focused)
         rectangle(dos_ctx, (rect_ui_config){
@@ -43,54 +53,58 @@ static void draw_solid_window(window_frame *frame, draw_ctx *ctx, int_point fixe
             .border_color = 0x44000000,
         }, (common_ui_config){ .point = (int_point){(uint32_t)fixed_point.x,(uint32_t)fixed_point.y}, .size = {fixed_size.width+BORDER_SIZE*1.5,fixed_size.height+BORDER_SIZE*1.5}, });
     
-    DRAW(rectangle(ctx, (rect_ui_config){
+    DRAW(rectangle(dos_ctx, (rect_ui_config){
         .border_size = BORDER_SIZE,
-        .border_color = saturate(system_theme.bg_color + 0x222222, focused ? 0 : -90),
+        .border_color = saturate_color(system_theme.palette.background + 0x222222, focused ? 0 : -90),
     }, (common_ui_config){
         .point = fixed_point,
         .size = fixed_size,
-        .background_color = saturate(system_theme.bg_color + 0x111111, focused ? 0 : -90),
+        .background_color = saturate_color(system_theme.palette.background + 0x111111, focused ? 0 : -90),
         .foreground_color = COLOR_WHITE,
     }), { 
-        label(ctx, (text_ui_config){
-            .slice = { frame->info.name, frame->info.name_length},
-            .font_size = 3,
-        }, (common_ui_config){
-            .point = RELATIVE(5, BORDER_SIZE+5),
-            .size = { parent.size.width-200, 30 },
-            .foreground_color = system_theme.accent_color,
-        });
-        bool close_pressed = false;
-        button(ctx, (rect_ui_config){}, (common_ui_config){
-            .point = RELATIVE(parent.size.width - (BORDER_SIZE * 2) - 40 - BORDER_SIZE,BORDER_SIZE),
-            .size = {30, 30},
-            .background_color = 0xFFB40000,
-        }, &close_pressed);
-        if (close_pressed){
-            send_signal(SIG_QUIT, frame->pid);
+        if (!frame->is_aux){
+            label(dos_ctx, (text_ui_config){
+                .slice = { frame->info.name, frame->info.name_length},
+                .font_size = 3,
+            }, (common_ui_config){
+                .point = RELATIVE(5, BORDER_SIZE+5),
+                .size = { parent.size.width-200, 30 },
+                .foreground_color = system_theme.palette.accent,
+            });
+            common_ui_config close_btn = rectangle(dos_ctx, (rect_ui_config){}, (common_ui_config){
+                .point = RELATIVE(parent.size.width - (BORDER_SIZE * 2) - 40 - BORDER_SIZE,BORDER_SIZE),
+                .size = {30, 30},
+                .background_color = 0xFFB40000,
+            });
+            if (check_close && mouse_in_rect((gpu_rect){close_btn.point, close_btn.size}, close_point)){
+                close_pid = frame->pid;
+            }
+#ifdef FEATURE_DEBUGGING
+            bool aux_pressed = false; 
+            button(dos_ctx, (rect_ui_config){}, (common_ui_config){
+                .point = RELATIVE(parent.size.width - (BORDER_SIZE * 2) - 80 - BORDER_SIZE,BORDER_SIZE),
+                .size = {30, 30},
+                .background_color = 0xFF40b0bc,
+            }, &aux_pressed);
+            if (aux_pressed){
+                if (!frame->aux || !frame->aux->win_id){
+                    new_aux_window(frame);
+                    if (frame->aux){
+                        frame->aux->popup = new_system_prompt(get_proc_by_pid(frame->aux->pid));
+                        focused_window = frame->aux;
+                        overlay_visible = true;
+                        dirty_windows = true;
+                    }
+                }
+            }
+#endif
+            rectangle(dos_ctx, (rect_ui_config){}, (common_ui_config){
+                .point = {fixed_point.x + BORDER_SIZE, fixed_point.y + (frame->is_aux ? 0 : TOOLBAR_HEIGHT)},
+                .size = {win_size.width - (BORDER_SIZE), BORDER_SIZE},
+                .background_color = 0x33000000,
+            });
         }
-        rectangle(ctx, (rect_ui_config){}, (common_ui_config){
-            .point = {fixed_point.x + BORDER_SIZE, fixed_point.y + TOOLBAR_HEIGHT},
-            .size = {win_size.width - (BORDER_SIZE), BORDER_SIZE},
-            .background_color = 0x33000000,
-        });
-        rectangle(ctx, (rect_ui_config){}, (common_ui_config){
-            .point = win_point,
-            .size = win_size,
-            .background_color = 0,
-            .foreground_color = COLOR_WHITE,
-        });
     });
-}
-
-void draw_window(window_frame *frame){
-    int_point fixed_point = { global_win_offset.x + frame->x - BORDER_SIZE, global_win_offset.y + frame->y - BORDER_SIZE };
-    gpu_size fixed_size = { frame->width + BORDER_SIZE*2, frame->height + BORDER_SIZE*2 + TOOLBAR_HEIGHT };
-    fixed_point.x /= zoom_scale;
-    fixed_point.y /= zoom_scale;
-    fixed_size.width /= zoom_scale;
-    fixed_size.height /= zoom_scale;
-    draw_solid_window(frame, dos_ctx, (int_point){(uint32_t)fixed_point.x,(uint32_t)fixed_point.y}, fixed_size, !frame->pid, system_theme.use_window_shadows, focused_window == frame);
 }
 
 gpu_point click_loc;
@@ -98,9 +112,14 @@ window_frame* clicked_frame;
 
 static inline void calc_click(void *node){
     window_frame* frame = (window_frame*)node;
-    gpu_point p = win_to_screen(frame, click_loc);//TODO: account for zoom
-    if (!p.x || !p.y) return;
-    clicked_frame = frame;
+    int_point fixed_point = { global_win_offset.x + frame->x - BORDER_SIZE, global_win_offset.y + frame->y + (frame->is_aux ? TOOLBAR_HEIGHT-BORDER_SIZE : -BORDER_SIZE) };
+    gpu_size fixed_size = { frame->width + BORDER_SIZE*2, frame->height + BORDER_SIZE*2 + (frame->is_aux ? 0 : TOOLBAR_HEIGHT) };
+    fixed_point.x /= zoom_scale;
+    fixed_point.y /= zoom_scale;
+    fixed_size.width /= zoom_scale;
+    fixed_size.height /= zoom_scale;
+    if (mouse_in_rect((gpu_rect){fixed_point, fixed_size}, click_loc))
+        clicked_frame = frame;
 }
 
 static inline void redraw_win(void *node){
@@ -117,8 +136,6 @@ draw_ctx img_draw_ctx;
 image_info img_info;
 
 static inline void draw_desktop(){
-    draw_ctx *ctx = gpu_get_ctx();
-    if (!ctx) return;
     if (img)
         fb_draw_img(dos_ctx, 0, 0, img, img_info.width, img_info.height);
     // else
@@ -161,91 +178,88 @@ void setup_desktop_bg(){
             rescale_image(info.width, info.height, img_info.width, img_info.height, oimg, img);
             release(oimg);
         }
-        system_theme.bg_color = calc_average(img, img_info.width * img_info.height);
-        system_theme.accent_color = text_color_for_base(system_theme.bg_color);
+        system_theme.palette.background = calc_average(img, img_info.width * img_info.height);
+        system_theme.palette.accent = text_color_for_base(system_theme.palette.background);
         release(imgf);
         closef(&fd);
     } else {
-        fb_fill_rect(&img_draw_ctx, 0, 0, img_draw_ctx.width, img_draw_ctx.height, system_theme.bg_color);
+        fb_fill_rect(&img_draw_ctx, 0, 0, img_draw_ctx.width, img_draw_ctx.height, system_theme.palette.background);
     }
+}
+
+int window_mode_cursors[] = {
+    [window_mode] = cursor_crosshair,
+    [doodle_mode] = cursor_pencil
+};
+
+void dos_focus_center(int index){
+    global_win_offset = (int_point){0,0};
+    dirty_windows = true;
+}
+
+void dos_focus_current(int index){
+    global_win_offset = (int_point){-focused_window->x + BORDER_SIZE * 5,-focused_window->y + BORDER_SIZE * 5};
+    dirty_windows = true;
+}
+
+void dos_trigger_overlay(){
+    overlay_visible = !overlay_visible;
+    switch_cursor(overlay_visible ? cursor_pointer : window_mode_cursors[mode]);
+    dirty_windows = true;
+}
+
+void dos_move_screen(int index){
+    int sign = index % 2 == 0 ? -1 : 1;
+    switch_focus(index < 2 ? sign : 0, index >= 2 ? sign : 0);   
+}
+
+void dos_switch_mode(int index){
+    mode = index;
+    switch_cursor(window_mode_cursors[mode]);
+    dirty_windows = true;
 }
 
 void setup_shortcuts(){
-    sid_f = sys_subscribe_shortcut_current((keypress){ 
+    register_shortcut((keypress){ 
         .modifier = KEY_MOD_LMETA,
         .keys = { KEY_F, 0, 0, 0, 0, 0}
-    });
-    sid_g = sys_subscribe_shortcut_current((keypress){ 
+    }, dos_focus_center, 0);
+    register_shortcut((keypress){ 
         .modifier = KEY_MOD_LMETA,
         .keys = { KEY_G, 0, 0, 0, 0, 0}
-    });
-    newwin_s = sys_subscribe_shortcut_current((keypress){
+    }, dos_focus_current, 0);
+    register_shortcut((keypress){
         .modifier = KEY_MOD_LMETA,
         .keys = { KEY_ENTER, 0, 0, 0, 0, 0}
-    });
-    
-    // copy_s = sys_subscribe_shortcut_current((keypress){
-    //     .modifier = KEY_MOD_LMETA,
-    //     .keys = { KEY_C, 0, 0, 0, 0, 0}
-    // });
-    
-    // paste_s = sys_subscribe_shortcut_current((keypress){
-    //     .modifier = KEY_MOD_LMETA,
-    //     .keys = { KEY_V, 0, 0, 0, 0, 0}
-    // });
-    
-    for (int i = 0; i < 4; i++)
-        move_shortcuts[i] = sys_subscribe_shortcut_current((keypress){
-            .modifier = KEY_MOD_LMETA,
-            .keys = { KEY_RIGHT + i, 0, 0, 0, 0, 0}
-        });
-    
-    for (int i = 0; i < mode_count; i++)
-        mode_shortcuts[i] = sys_subscribe_shortcut_current((keypress){
-            .modifier = KEY_MOD_LALT,
-            .keys = { KEY_1 + i }
-        });
-}
+    }, new_managed_window, 0);
 
-void check_shortcuts(){
-    if (sys_shortcut_triggered_current(sid_g)){
-        global_win_offset = (int_point){0,0};
-        dirty_windows = true;
-    }
-    if (sys_shortcut_triggered_current(sid_f) && focused_window){
-        global_win_offset = (int_point){-focused_window->x + BORDER_SIZE * 5,-focused_window->y + BORDER_SIZE * 5};
-        dirty_windows = true;
-    }
-    if (sys_shortcut_triggered_current(newwin_s))
-        new_managed_window();
-    // if (sys_shortcut_triggered_current(copy_s)){
-    //     print("Copy");
-    //     //TODO: How do normal applications know they're supposed to copy/paste?
-    // }
-    // if (sys_shortcut_triggered_current(paste_s)){
-    //     print("Paste");
-    //     //TODO: How do normal applications know they're supposed to copy/paste?
-    // }
-    for (int i = 0; i < 4; i++)
-        if (sys_shortcut_triggered_current(move_shortcuts[i])){
-            int sign = i % 2 == 0 ? -1 : 1;
-            switch_focus(i < 2 ? sign : 0, i >= 2 ? sign : 0);   
-        }
-    for (int i = 0; i < mode_count; i++)
-        if (sys_shortcut_triggered_current(mode_shortcuts[i])){
-            mode = i;
-            switch (mode) {
-            case window_mode: switch_cursor(cursor_crosshair); break;
-            case doodle_mode: switch_cursor(cursor_pencil); break;
-            default: break;
-            }
-        }
+    register_shortcut((keypress){
+        .modifier = KEY_MOD_LALT,
+        .keys = { KEY_V }
+    }, dos_trigger_overlay, 0);
+    
+    register_shortcut_sequence((keypress){
+        .modifier = KEY_MOD_LMETA,
+        .keys = { KEY_RIGHT, 0, 0, 0, 0, 0}
+    }, dos_move_screen, 4);
+    
+    register_shortcut_sequence((keypress){
+        .modifier = KEY_MOD_LALT,
+        .keys = { KEY_1, 0, 0, 0, 0, 0}
+    }, dos_switch_mode, mode_count);
 }
 
 void refresh_desktop_colors(){
     setup_desktop_bg();
     draw_desktop();
     dirty_windows = true;
+}
+
+static inline window_frame* get_current_mouse_window(gpu_point loc){
+    click_loc = loc;
+    clicked_frame = 0;
+    linked_list_for_each(window_list, calc_click);
+    return clicked_frame;
 }
 
 int window_system(){
@@ -259,16 +273,18 @@ int window_system(){
     bool drawing = false;
     bool dragging = false;
     
+    int redraw_repeat = 0;
+    
     while (1){
         bool active = false;
         check_shortcuts();
-        if (mouse_button_pressed(MMB)){
+        if (mouse_button_pressed(MMB) && !overlay_visible){//TODO: all the infinite canvas behavior can be removed and replaced with infcanvas.h (by adding an implementable function pointer to can_interact_with_infcanvas to prevent action while within a window)
             active = true;
             if (!dragging && !drawing){
                 dragging = true;
                 start_point = get_mouse_pos();
             }
-            if (dragging){
+            if (dragging && !get_current_mouse_window(get_mouse_pos())){
                 gpu_point end_point = get_mouse_pos();
                 global_win_offset.x += end_point.x-start_point.x;
                 global_win_offset.y += end_point.y-start_point.y;
@@ -277,10 +293,17 @@ int window_system(){
             }
         } 
         else dragging = false;
-        if (mouse_button_pressed(LMB)){
+        irq_flags_t irq = irq_save_disable();
+        bool lmb_pressed = mouse_button_pressed(LMB);
+        gpu_point mouse = get_mouse_pos();
+        irq_restore(irq);
+        if (lmb_pressed && !overlay_visible){
             if (!drawing && !dragging){
                 drawing = true;
-                start_point = get_mouse_pos();
+                start_point = mouse;
+                close_point = start_point;
+                close_click = true;
+                dirty_windows = true;
             }
             active = true;
             switch (mode){
@@ -294,22 +317,21 @@ int window_system(){
                 } break;
                 default: break;
             }
-        } else if (drawing){
+        } else if (drawing && !overlay_visible){
             switch (mode){
                 case window_mode: {
                     gpu_point end_point = get_mouse_pos();
                     gpu_size size = {abs(end_point.x - start_point.x), abs(end_point.y - start_point.y)};
-                    click_loc = start_point;
-                    clicked_frame = 0;
-                    linked_list_for_each(window_list, calc_click);
-                    window_frame *ini_wf = clicked_frame;
-                    click_loc = end_point;
-                    clicked_frame = 0;
-                    linked_list_for_each(window_list, calc_click);
+                    window_frame *ini_wf = get_current_mouse_window(start_point);
+                    window_frame *curr_win = get_current_mouse_window(end_point);
                     if (size.width < 0x10 && size.height < 0x10){
                         //Small movements are counted as clicks
-                        if (clicked_frame && focused_window != clicked_frame) sys_set_focus(clicked_frame->pid);
-                    } else if (!linked_list_count(window_list) || ((clicked_frame != ini_wf || !clicked_frame) && clicked_frame != focused_window && ini_wf != focused_window)){
+                        if (curr_win && focused_window != curr_win) sys_set_focus(curr_win->pid);
+                    } else if (
+                        !linked_list_count(window_list) || 
+                        !curr_win ||
+                        (curr_win != ini_wf && curr_win != focused_window && ini_wf != focused_window)
+                    ){
                         //Others create a window unless they happen fully within a window or intersect with the focused window, as we consider those to happen inside the window itself
                         int_point fixed_point = { min(end_point.x,start_point.x),min(end_point.y,start_point.y) };
                         disable_interrupt();
@@ -320,13 +342,10 @@ int window_system(){
             }
             drawing = false;
         }
-        if (system_theme.use_desktop_zoom){
+        if (system_theme.use_desktop_zoom && !overlay_visible){
             i8 scroll = get_raw_mouse_in().scroll;
             if (scroll){
-                click_loc = get_mouse_pos();
-                clicked_frame = 0;
-                linked_list_for_each(window_list, calc_click);
-                if (!clicked_frame){
+                if (!get_current_mouse_window(get_mouse_pos())){
                     zoom_scale += -scroll;
                     zoom_scale = clampf(zoom_scale, 0.25f, 5);
                     dirty_windows = true;
@@ -334,19 +353,56 @@ int window_system(){
             }
         }
         disable_interrupt();
-        if (mouse_any_button_pressed()) dirty_windows = true;
+        gpu_point curr_mouse = get_mouse_pos();
+        //TODO: move the window mouse position & button translation here so we can simplify that logic
+        bool in_menu = draw_menu(dos_ctx,curr_mouse,mouse_button_pressed(LMB));
+        window_frame *curr_frame = get_current_mouse_window(curr_mouse);
+        if (curr_frame || in_menu){
+            if (mouse_any_button_pressed() && curr_frame && curr_mouse.y-curr_frame->y <= MENU_HEIGHT) dirty_windows = true;
+            if (switch_cursor(cursor_pointer)){
+                redraw_repeat = 5;
+            }
+        } else {
+            if (switch_cursor(window_mode_cursors[mode])){
+                redraw_repeat = 5;
+            }
+        }
         if (dirty_windows){
             active = true;
             draw_desktop();
+            draw_menu(dos_ctx,curr_mouse,mouse_button_pressed(LMB));
             linked_list_for_each(window_list, redraw_win);
+            if (overlay_visible)
+                draw_overlay(focused_window);
             dirty_windows = false;
+            close_click = false;
+            if (close_pid && !overlay_visible) {
+                process_t *proc = get_proc_by_pid(close_pid);
+                if (proc && proc->state != STOPPED && auth_request(auth_get_proc_token(get_current_proc()), auth_process_send_signals, resource_map_process(proc))) send_signal(SIG_QUIT, close_pid);
+            }
+            close_pid = 0;
         }
-        draw_menu();
+        if (redraw_repeat){
+            redraw_repeat--;
+            dos_ctx->full_redraw = true;
+        }
+        render_cursor();
         gpu_flush();
         enable_interrupt();
         if (!active && !dirty_windows && !mouse_button_pressed(LMB) && !mouse_button_pressed(MMB)) msleep(25);
     }
     return 0;
+}
+
+extern gpu_point mouse_loc;
+
+void dos_rerender_inside(window_frame *frame){
+    if (!frame) return;
+    gpu_rect window_rect = (gpu_rect){{global_win_offset.x + frame->x,global_win_offset.y + frame->y},{frame->width,frame->height+TOOLBAR_HEIGHT}};//TODO: make window use rect directly
+    if (overlay_visible && window_visible(frame))
+        copy_overlay(window_rect);
+    if (mouse_in_rect(window_rect,mouse_loc))
+        render_cursor();
 }
 
 process_t *win_system_proc;

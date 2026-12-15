@@ -8,10 +8,10 @@
 #include "memory/addr.h"
 #include "memory/memory.h"
 #include "process/isolated_fs/isolated_fs.h"
+#include "syscalls/syscalls.h"
 
 void kernel_thread_return_trampoline(int32_t exit_code){
-    switch_proc(YIELD);//TODO: proper cleanup
-    while (true){}
+    halt_thread(exit_code);
 }
 
 void kernel_process_return_trampoline(int32_t exit_code) {
@@ -48,7 +48,11 @@ process_t *create_kernel_process(const char *name, int (*func)(int argc, char* a
 
     proc->heap_phys = heap;
     
-    new_thread(proc, &proc->main_thread, 0x205, (uptr)func);
+    if (!new_thread(proc, &proc->main_thread, 0x205, (uptr)func)) {
+        reset_process(proc);
+        irq_restore(irq);
+        return 0;
+    }
 
     if (argc > 0 && argv) {
 

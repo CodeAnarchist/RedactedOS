@@ -5,6 +5,7 @@
 #include "data/format/url.h"
 #include "std/memory.h"
 #include "std/string.h"
+#include "filesystem/modules/fs_isolation.h"
 #include "syscalls/syscalls.h"
 #include "process/scheduler.h"
 

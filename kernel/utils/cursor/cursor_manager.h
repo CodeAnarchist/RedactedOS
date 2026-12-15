@@ -17,9 +17,11 @@ typedef enum {
     // cursor_hresize,
     // cursor_wresize,
     // cursor_dresize,
+    cursor_count
 } cursor_types;
 
 extern cursor_types current_cursor_type;
+extern gpu_point cursor_offset;
 
 void default_cursor();
 bool switch_cursor(cursor_types);
@@ -28,6 +30,8 @@ void list_cursors();
 #define CURSOR_WIDTH 64
 #define CURSOR_HEIGHT 64
 
+bool cursor_is_fallback();
+draw_ctx get_cursor_for_state(bool pressed);
 draw_ctx get_cursor();//TODO: tint
 draw_ctx get_resized_cursor(int width, int height);
 

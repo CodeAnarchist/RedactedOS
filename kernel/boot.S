@@ -1,3 +1,4 @@
+#include "asm.inc"
 #include "sysregs.h"
 .section .boot.data,"aw"
 .align 3
@@ -15,9 +16,8 @@ boot_fault_info_el1:
 .set boot_fault_info_el2, boot_fault_info_el1 + 6*8
 .set boot_fault_info_el3, boot_fault_info_el1 + 2*6*8
 
-.global _start
 .section .boot.entry,"ax"
-_start:
+func _start
     ldr x3, =boot_args
     stp x0, x1, [x3]
     str x2, [x3, #16]
@@ -178,6 +178,7 @@ stack_setup:
     bl boot_mmu_setup
 
     b .
+endfunc _start
 
 //early exc vectors
 .section .boot.vectors,"ax"
@@ -212,17 +213,9 @@ stack_setup:
 //0x800 bytes
 .macro VECTOR_TABLE label, esr, elr, far, info
 \label:
-    BOOT_VECTOR_COMMON \esr, \elr, \far, \info
-    .space 128 - (. - \label) % 128 //pad
-    BOOT_VECTOR_COMMON \esr, \elr, \far, \info
-    .space 128
-    BOOT_VECTOR_COMMON \esr, \elr, \far, \info
-    .space 128
-    BOOT_VECTOR_COMMON \esr, \elr, \far, \info
-    .space 128
-    .rept 12
+    .rept 16
         BOOT_VECTOR_COMMON \esr, \elr, \far, \info
-        .space 128
+        .balign 128
     .endr
 .endm
 

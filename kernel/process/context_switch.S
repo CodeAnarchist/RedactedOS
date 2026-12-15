@@ -1,34 +1,23 @@
+#include "asm.inc"
 #include "sysregs.h"
+#include "context_regs.inc"
 
-.global save_pc_interrupt
-save_pc_interrupt:
+func save_pc_interrupt
     mrs x1, elr_el1
     str x1, [x0, #(8 * 32)]
 
     ret
+endfunc save_pc_interrupt
 
-.global restore_context
-restore_context:
+func restore_context_ttbr1
+    bl restore_kttbr
+
+func restore_context
     adrp x18, cpec
     add x18, x18, :lo12:cpec
     ldr x18, [x18]
     // Restore general-purpose registers
-    ldp x0, x1, [x18, #(8 * 0)]
-    ldp x2, x3, [x18, #(8 * 2)]
-    ldp x4, x5, [x18, #(8 * 4)]
-    ldp x6, x7, [x18, #(8 * 6)]
-    ldp x8, x9, [x18, #(8 * 8)]
-    ldp x10, x11, [x18, #(8 * 10)]
-    ldp x12, x13, [x18, #(8 * 12)]
-    ldp x14, x15, [x18, #(8 * 14)]
-    ldr x16,      [x18, #(8 * 16)]
-    ldr      x19, [x18, #(8 * 19)]
-    ldp x20, x21, [x18, #(8 * 20)]
-    ldp x22, x23, [x18, #(8 * 22)]
-    ldp x24, x25, [x18, #(8 * 24)]
-    ldp x26, x27, [x18, #(8 * 26)]
-    ldp x28, x29, [x18, #(8 * 28)]
-    ldr x30,      [x18, #(8 * 30)]    
+    restore_regs 1
 
     ldr x17, [x18, #(8 * 33)]
     msr spsr_el1, x17
@@ -56,3 +45,35 @@ restore_context:
     ldr x18, [x18, #(8 * 18)]
 
     eret
+endfunc restore_context
+endfunc restore_context_ttbr1
+
+func kernel_suspend_ctx
+    stp x17, x18, [sp, #-80]!
+    mrs x17, daif
+    msr daifset, #0xf
+    isb
+    adrp x18, cpec
+    add x18, x18, :lo12:cpec
+    ldr x18, [x18]
+    save_regs 0, x17
+
+    mov x16, #(SPSR_EL1h | 0x3c0) //DAIF
+    str x16, [x18, #(8 * 33)]
+    mov x17, sp
+    adr x16, .Lkernel_resume
+    stp x17, x16, [x18, #(8 * 31)]
+
+    ldr x18, [x18, #(8 * 18)]
+    mov x16, x0
+    mov x0, x1
+    blr x16
+    b restore_context
+
+.Lkernel_resume:
+    restore_fprs 0, x17
+    add sp, sp, #80
+    msr daif, x17
+    isb
+    ret
+endfunc kernel_suspend_ctx

@@ -1,6 +1,6 @@
 #include "ramfb.hpp"
 #include "console/kio.h"
-#include "ui/draw/draw.h"
+#include "draw/draw.h"
 #include "std/memory_access.h"
 #include "std/std.h"
 #include "std/memory.h"
@@ -41,7 +41,7 @@ RamFBGPUDriver* RamFBGPUDriver::try_init(gpu_size preferred_screen_size){
 
 bool RamFBGPUDriver::init(gpu_size preferred_screen_size){
     file = {};
-//TODO: This should handle retina, but there's no simple way AFAIK to detect host system and I cba editing Makefile
+//TODO: This should handle higher DPIs, but there's no simple way AFAIK to detect host system and I cba editing Makefile
 // #if QEMU
 //     preferred_screen_size.width /= 2;
 //     preferred_screen_size.height /= 2;
@@ -83,6 +83,7 @@ bool RamFBGPUDriver::init(gpu_size preferred_screen_size){
         .height = screen_size.height,
         .dirty_count = 0,
         .full_redraw = 0,
+        .display_scale = 1,
     };
 
     update_gpu_fb();
@@ -103,9 +104,9 @@ void RamFBGPUDriver::update_gpu_fb(){
         .stride = __builtin_bswap32(stride),
     };
 
-    kprintfv("[RAMFB] writing descriptor selector=%x fb_pa=%x %ix%i stride=%x", file.selector, (uintptr_t)fb_pa, screen_size.width, screen_size.height, stride);
+    //kprintfv("[RAMFB] writing descriptor selector=%x fb_pa=%x %ix%i stride=%x", file.selector, (uintptr_t)fb_pa, screen_size.width, screen_size.height, stride);
     fw_cfg_dma_write(&fb, sizeof(fb), file.selector);
-    kprintfv("[RAMFB] descriptor w completed");
+    //kprintfv("[RAMFB] descriptor w completed");
 }
 
 gpu_size RamFBGPUDriver::get_screen_size(){

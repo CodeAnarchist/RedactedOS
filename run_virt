@@ -30,8 +30,8 @@ AUDIO_BACKEND="sdl"
 VIRTIO_GPU_VARS=",xres=1920,yres=1080"
 GL="on"
 
-USE_FB=false
-USE_NET=true
+USE_FB=true
+USE_NET=false
 
 if [ "$USE_FB" == true ]; then 
   SELECTED_GPU="ramfb"
@@ -51,6 +51,7 @@ elif [ "$OS_TYPE" = "Linux" ]; then
     NETDEV="-netdev user,id=net0"
     PRIVILEGE=""
     DISPLAY_MODE="sdl"
+    #DISPLAY_MODE="gtk"
     if [ "$USE_FB" != true ]; then
       SELECTED_GPU="virtio-gpu-pci$VIRTIO_GPU_VARS"
     fi

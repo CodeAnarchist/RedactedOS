@@ -9,19 +9,19 @@ LD         := $(ARCH)ld
 AR         := $(ARCH)ar
 OBJCOPY    := $(ARCH)objcopy
 
-BUILD_DIR := ./build
+BUILD_DIR := ./.build
 
 COMMON_FLAGS  ?= -ffreestanding -nostdlib -fno-exceptions -fno-unwind-tables \
                  -fno-asynchronous-unwind-tables -g -O0 -Wall -Wextra \
                  -Wno-unused-parameter -Wno-address-of-packed-member \
-                 -Werror \
+                 -Werror -Wno-unused-variable \
                  -Wno-unused-function -Wno-missing-field-initializers
 
 ifeq ($(ARCH), aarch64-none-elf-)
 COMMON_FLAGS += -mcpu=cortex-a72 -Wno-error=sized-deallocation 
 endif
 
-CFLAGS_BASE   ?= $(COMMON_FLAGS) -std=c99
+CFLAGS_BASE   += $(COMMON_FLAGS) -std=c99
 CXXFLAGS_BASE ?= $(COMMON_FLAGS) -fno-rtti
 LDFLAGS_BASE  ?=
 
