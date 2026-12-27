@@ -51,7 +51,6 @@ elif [ "$OS_TYPE" = "Linux" ]; then
     NETDEV="-netdev user,id=net0"
     PRIVILEGE=""
     DISPLAY_MODE="sdl"
-    #DISPLAY_MODE="gtk"
     if [ "$USE_FB" != true ]; then
       SELECTED_GPU="virtio-gpu-pci$VIRTIO_GPU_VARS"
     fi

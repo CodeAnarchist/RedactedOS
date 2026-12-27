@@ -91,7 +91,6 @@ void boot_draw_lines(gpu_point current_point, gpu_point next_point, gpu_size siz
         kbd_event kbd = {};
         if (read_event(&kbd) && kbd.type == KEY_PRESS)
             stop_current_process(0);
-        render_cursor();
         gpu_flush();
     }
 }

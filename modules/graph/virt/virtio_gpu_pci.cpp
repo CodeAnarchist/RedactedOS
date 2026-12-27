@@ -344,7 +344,7 @@ bool VirtioGPUDriver::transfer_to_host(uint32_t resource_id, gpu_rect rect) {
 
 void VirtioGPUDriver::flush() {
 
-    if (cursor_ready && (last_cursor_type == cursor_invalid || last_cursor_type != current_cursor_type)){
+    if (cursor_enabled && (last_cursor_type == cursor_invalid || last_cursor_type != current_cursor_type)){
         gpu_point pos = get_mouse_pos();
         update_cursor(pos.x, pos.y, true);
     }
@@ -487,12 +487,12 @@ bool VirtioGPUDriver::new_cursor(){
 
 void VirtioGPUDriver::setup_cursor()
 {
-    cursor_ready = true;
+    get_cursor();
 }   
 
 void VirtioGPUDriver::update_cursor(uint32_t x, uint32_t y, bool full)
 {
-    cursor_ready = true;
+    if (!cursor_enabled) return;
     if (!cursor_backing_attached && !new_cursor()) return;
 
     if (full || last_cursor_type == cursor_invalid || last_cursor_type != current_cursor_type) {

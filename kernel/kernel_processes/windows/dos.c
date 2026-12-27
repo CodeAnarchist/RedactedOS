@@ -386,6 +386,10 @@ int window_system(){
             redraw_repeat--;
             dos_ctx->full_redraw = true;
         }
+        if (!cursor_enabled){
+            gpu_flush();
+            cursor_enabled = true;
+        }
         render_cursor();
         gpu_flush();
         enable_interrupt();

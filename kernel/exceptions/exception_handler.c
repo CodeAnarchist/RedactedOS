@@ -4,8 +4,6 @@
 #include "graph/graphics.h"
 #include "timer.h"
 #include "theme/theme.h"
-#include "std/string.h"
-#include "sysregs.h"
 #include "process/syscall.h"
 
 static bool panic_triggered = false;
@@ -30,10 +28,8 @@ void handle_exception(const char* type, uint64_t info) {
     const char *fmt = "%s \r\nESR_EL1: %llx\r\nELR_EL1: %llx\r\nFAR_EL1: %llx";
     string_format_buf(buf, sizeof(buf), fmt,type,esr,elr,far);
 
-    bool old_panic_skip_trace = panic_skip_trace;
     panic_skip_trace = syscall_depth > 0;
     panic(buf, info);
-    panic_skip_trace = old_panic_skip_trace;
 }
 
 void fiq_el1_handler(){ handle_exception("FIQ EXCEPTION\r\n", 0); }

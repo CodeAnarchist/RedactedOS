@@ -105,7 +105,6 @@ private:
     color *cursor_backing = nullptr;
     bool cursor_backing_attached = 0;
     bool cursor_pressed = 0;
-    bool cursor_ready = 0;
     cursor_types last_cursor_type = cursor_invalid;
 
     virtio_gpu_ctrl_hdr *trans_resp = nullptr;

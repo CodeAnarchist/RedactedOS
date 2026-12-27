@@ -20,4 +20,5 @@ trace
 screenlog.0
 feature_flags.mk
 /assets/cursors/*
+/assets/theme.config
 kernel.map

@@ -95,7 +95,6 @@ int login_screen(){
         }
 
         old_kp = kp;
-        render_cursor();
         gpu_flush();
         string_free(s);
         msleep(25);

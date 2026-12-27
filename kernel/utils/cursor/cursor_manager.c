@@ -10,6 +10,7 @@
 
 draw_ctx current_cursor;
 cursor_types current_cursor_type;
+bool cursor_enabled = false;
 
 static color* fallback_cursor;
 static color fallback_tint = 0xFFFFFFFF;

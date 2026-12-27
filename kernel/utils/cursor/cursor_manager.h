@@ -21,6 +21,7 @@ typedef enum {
 } cursor_types;
 
 extern cursor_types current_cursor_type;
+extern bool cursor_enabled;
 extern gpu_point cursor_offset;
 
 void default_cursor();

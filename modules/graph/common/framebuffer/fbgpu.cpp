@@ -3,11 +3,13 @@
 #include "console/kio.h"
 #include "memory/page_allocator.h"
 #include "utils/cursor/cursor_manager.h"
-
-#define cursor_dim 64
-#define cursor_size cursor_dim*cursor_dim*bpp
+#include "input/input_dispatch.h"
 
 void FBGPUDriver::flush(){
+    if (cursor_enabled && !cursor_ready) {
+        gpu_point pos = get_mouse_pos();
+        update_cursor(pos.x, pos.y, false);
+    }
     restore_below_cursor();
     if (ctx.full_redraw) {
         uint32_t* tmp = back_framebuffer;
@@ -52,8 +54,6 @@ void FBGPUDriver::setup_cursor(){
     get_cursor();
 }
 
-#define cursor_loc(x,y,row) 
-
 void FBGPUDriver::restore_below_cursor(){
     if (cursor_updated && !ctx.full_redraw){
         i32 x = cursor_x + drawn_cursor_offset.x;
@@ -68,12 +68,13 @@ void FBGPUDriver::restore_below_cursor(){
             overfy = y;
             y = 0;
         }
-        if (overfx > -cursor_dim && overfy > -cursor_dim) mark_dirty(&ctx, x, y, cursor_dim+overfx, cursor_dim+overfy);
+        if (overfx > -CURSOR_WIDTH && overfy > -CURSOR_HEIGHT) mark_dirty(&ctx, x, y, CURSOR_WIDTH+overfx, CURSOR_HEIGHT+overfy);
     }
     cursor_updated = false;
 }
 
 void FBGPUDriver::update_cursor(uint32_t x, uint32_t y, bool full){
+    if (!cursor_enabled) return; 
     restore_below_cursor();
     cursor_x = x;
     cursor_y = y;
@@ -82,12 +83,12 @@ void FBGPUDriver::update_cursor(uint32_t x, uint32_t y, bool full){
 }
 
 void FBGPUDriver::draw_cursor(){
-    if (!cursor_ready) return;
+    if (!cursor_enabled || !cursor_ready) return;
     draw_ctx cursor_ctx = get_cursor_for_state(cursor_pressed);
     drawn_cursor_offset = cursor_offset;
-    for (i32 cy = 0; cy < cursor_dim; cy++){
-        for (i32 cx = 0; cx < cursor_dim; cx++){
-            uint32_t val = cursor_ctx.fb[((cy * cursor_dim) + cx)];
+    for (i32 cy = 0; cy < CURSOR_HEIGHT; cy++){
+        for (i32 cx = 0; cx < CURSOR_WIDTH; cx++){
+            uint32_t val = cursor_ctx.fb[((cy * CURSOR_WIDTH) + cx)];
             u8 alpha = val >> 24;
             if (alpha){
                 i32 x_loc = cursor_x + drawn_cursor_offset.x + cx;

@@ -10,6 +10,7 @@ $(SUBDIRS):
 	$(MAKE) -f $(MAKEFILE) -C $@ DRIVER_TARGET=$(DRIVER_TARGET)
 
 clean: $(SUBCLEAN)
+	$(RM) lib*.a
 
 $(SUBCLEAN): %.clean:
 	$(MAKE) -f $(MAKEFILE) -C $* clean DRIVER_TARGET=$(DRIVER_TARGET)

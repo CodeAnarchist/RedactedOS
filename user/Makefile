@@ -2,7 +2,7 @@ include ../common.mk
 
 USER_DIRS := $(sort $(dir $(wildcard */*.S */*.c */*.cpp)))
 SUBDIRS := $(filter-out build/ resources/ %.red/,$(USER_DIRS))
-SUBCLEAN := $(addsuffix .clean,$(SUBDIRS))
+SUBCLEAN := $(addsuffix .clean,$(filter-out build/ resources/ %.red/,$(wildcard */)))
 SUBDUMP := $(addsuffix .dump,$(SUBDIRS))
 MAKEFILE := $(CURDIR)/UserMakefile
 

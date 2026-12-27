@@ -179,7 +179,7 @@ It has no intended structure, since it's created and mostly managed externally, 
 
 The system has a way of customizing look and feel, as well as some behavior, such as the initial animation that plays on boot, or even the name of the OS on screen and the text that appears on a panic screen, which is unfortunately too common.
 
-Place a file named `theme.config` inside `fs/redos` in the project directory to have it picked up as the theme.
+Place a file named `theme.config` inside `assets` in the project directory. It will be copied into `fs/redos` during building. If no configuration is available, the system will use its defaults.
 The file is a simplified TOML format (mostly in the sense that it doesn't do \[these\]), and supports strings, ints and booleans as 0/1 values. 
 More documentation or a template will be provided soon, as well as a way to edit the theme within the system itself, since UI customization should not be done through text files, but for the time being, look into `/kernel/theme/theme.h and .c` for possible values.
 

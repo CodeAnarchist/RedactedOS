@@ -11,6 +11,7 @@ $(SUBDIRS):
 	$(MAKE) -f $(MAKEFILE) -C $@
 
 clean: $(SUBCLEAN)
+	$(RM) lib*.a
 
 $(SUBCLEAN): %.clean:
 		$(MAKE) -f $(MAKEFILE) -C $* clean
